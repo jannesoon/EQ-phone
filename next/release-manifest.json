@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-11-25T16:57:57.373Z",
+  "generatedAt": "2026-12-16T06:58:23.468Z",
   "entrypoint": "index.html",
   "outputRoot": ".",
   "sourceRoots": [
@@ -9,7 +9,7 @@
     "cloud-candidate/static"
   ],
   "parameters": {
-    "releaseVersion": "phone-r15",
+    "releaseVersion": "phone-r19",
     "apiBase": "https://jeeapoehmvwpsujsfhao.supabase.co/functions/v1/yunshufang-web-api",
     "agentBase": "https://desktop-8i3jek4.taild484c1.ts.net/mobile-host",
     "hostConnectionAvailable": false,
@@ -72,8 +72,8 @@
     },
     {
       "path": "context-assembler.js",
-      "bytes": 53634,
-      "sha256": "41ac7448e0de5d2887698e58bb83447d9a77cea045b11128924f172f3ca44d85"
+      "bytes": 56278,
+      "sha256": "37efef4f3ccaaee3b508f4b23eae421c6da7a49dba33fae3a3e6ecbfa115413e"
     },
     {
       "path": "device-pairing-panel.js",
@@ -107,8 +107,8 @@
     },
     {
       "path": "host-sync-client.js",
-      "bytes": 35684,
-      "sha256": "e9e998f4b1fbfdee7eea2f8e57fe93bf1524a6df5f83d8af0d02bbcdea588500"
+      "bytes": 37316,
+      "sha256": "acf2b1729f948ec5fb8af6c08b5cee9e0d46d4e9d626c9c1fb47d23da79d95b5"
     },
     {
       "path": "icons/app-icon.png",
@@ -122,13 +122,13 @@
     },
     {
       "path": "index.html",
-      "bytes": 10690,
-      "sha256": "c2891f87056ea198a1364265b52e96f427770708c1eda5fb3fb62372aaacce92"
+      "bytes": 10691,
+      "sha256": "c542780b0c52edd54aa01dc8737890222faf69c8eb8fb84af933044befab8be2"
     },
     {
       "path": "library/app.js",
       "bytes": 152060,
-      "sha256": "37a9d7cab30dc5dcc9670468aeb3ec81154a5183ac584d83aab8bead4f064510"
+      "sha256": "a59bac9bc211c06bb2c4212a97b77bb43d6431f9c1f1e3c57af148e6ec93e43e"
     },
     {
       "path": "library/assets/doctor-office-clean.png",
@@ -173,7 +173,7 @@
     {
       "path": "library/auth-client.js",
       "bytes": 3060,
-      "sha256": "d15b6054c2bbd15b107607be4bac41873dffcb9330f8f446561d4cd18608b782"
+      "sha256": "e5aae636e5768e5e2150ac250e9a0e0596c4e0f5cd18898ab57014c2ecd68924"
     },
     {
       "path": "library/cloud-view.css",
@@ -193,17 +193,17 @@
     {
       "path": "library/gate.html",
       "bytes": 5890,
-      "sha256": "755c474dd534e5846fd513fd158242c18c1a38b725a9d770e71bba3c9a89a629"
+      "sha256": "ae2144e0209e61d7c0aed2f8180476484f36f192a6868b951aed7886eae8e8f8"
     },
     {
       "path": "library/gate.js",
       "bytes": 4433,
-      "sha256": "ab81c84cac13f35ea2a797f61aa2b77ade1f145b3ba46387cb9759ba1c235751"
+      "sha256": "9a7be5ba9735857c5fa1519737833ed67d8258c7f893d75ef13f50a93065af75"
     },
     {
       "path": "library/index.html",
       "bytes": 10837,
-      "sha256": "4ed2f2701ca27c87d1bb637d70db726cd877a04a89215dd3bc7a46eb2579944b"
+      "sha256": "ea1d577c07e000d8626d193c688dae78a8c4961acfa70abc10a8889194cb8ce4"
     },
     {
       "path": "library/phone-refinements.css",
@@ -223,7 +223,7 @@
     {
       "path": "library/transport.js",
       "bytes": 9184,
-      "sha256": "17073388a889a99a2ea081e4a0abc6913960206d25acf42f099c136ea887987b"
+      "sha256": "fb32ddc62f8135d2707fc371effee47836c2c543f22b75665241ee3149f1614d"
     },
     {
       "path": "manifest.json",
@@ -278,7 +278,7 @@
     {
       "path": "mobile-integration.css",
       "bytes": 30821,
-      "sha256": "f697cb5f009baadd70298e07d68e8baeeb39ec0b1e00c5350c8ecec39aa0452b"
+      "sha256": "bf086ecd4cc0bf7c9579918035c3c4432bdc87a11a23641ceb2724efd06ca36e"
     },
     {
       "path": "mobile-library.js",
@@ -288,7 +288,7 @@
     {
       "path": "mobile-runtime.js",
       "bytes": 664,
-      "sha256": "38d3ac7be7ee1943a49c88dce24c3e27dd1424d199d99ce9ac77f016838e62e1"
+      "sha256": "d7b4d390f04b331cc6d477e92a0a7e113e40ad7933f7680a7836be008a594749"
     },
     {
       "path": "openai-compatible.js",
@@ -318,7 +318,7 @@
     {
       "path": "phone-sw.js",
       "bytes": 8679,
-      "sha256": "e1c6305fbfb305f444f1f31ca6d5d3cbeb8e33412fb7a55f82f2fad6127b4691"
+      "sha256": "62c1aefd94fc2dae67397ce79e69a4b6199316c468d3ca50969993b12cae1103"
     },
     {
       "path": "phone-themes.css",
@@ -352,13 +352,13 @@
     },
     {
       "path": "rolling-continuity.js",
-      "bytes": 8418,
-      "sha256": "5a4a0db0080ff9a3083dc9d57e8fb75e6824a852e84e76f655e35e8479df0b6a"
+      "bytes": 8456,
+      "sha256": "1d578c0493dc22074d578964f85351dd1a32e09fbfb00645ec6f5d2b0d6721c1"
     },
     {
       "path": "script.js",
-      "bytes": 1091234,
-      "sha256": "3cc7c22389f4fc634f50a66734542013da2dc6ca6bc05f0d8ef3d3a31c7c96e9"
+      "bytes": 1102280,
+      "sha256": "3b7edaca0fc955ce97caa141d405223562d432a489b0f31be7cbeea821c88043"
     },
     {
       "path": "session-checkpoint-panel.js",
@@ -367,8 +367,8 @@
     },
     {
       "path": "session-manager.js",
-      "bytes": 16351,
-      "sha256": "94e9db6a89cb2f11204a01aa2b92a78616da98ce4f3fe6adea97e11ad60627d1"
+      "bytes": 17013,
+      "sha256": "9e281029112ba30c0d090d3588f367677e82928f8ba8e6c20aa8c3ee83203884"
     },
     {
       "path": "speech-director.js",
@@ -382,8 +382,8 @@
     },
     {
       "path": "sync-queue.js",
-      "bytes": 9589,
-      "sha256": "4b6b77b4eb2ba740099d55903a42f25ee51751a81bcc36cd2d8138d21f2657a8"
+      "bytes": 20776,
+      "sha256": "a6b2af3cca9a922ed026688d03a0e4bac6974565bc52762611d6e04c878315a6"
     },
     {
       "path": "task-center-panel.js",

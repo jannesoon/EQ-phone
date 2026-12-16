@@ -183,7 +183,7 @@
     const WEEKDAY_LABELS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
     const messageTimestampMs = message => {
         const raw = Number(message?.timestampRaw);
-        if (Number.isFinite(raw) && raw > 0) return raw;
+        if (Number.isFinite(raw) && raw > 0 && Number.isFinite(new Date(raw).getTime())) return raw;
         const value = textOf(message?.timestamp).trim();
         if (!value) return null;
         const validCalendar = (year, month, day, hour = null, minute = null, second = null) => {
@@ -399,6 +399,40 @@
         return `历史资料边界：覆盖原文 ${coverageText}；原文时间范围 ${dateText}；${cutoff}。摘要中的“今天、刚才、现在、明天”等相对词属于各自原文时间，不是本轮；旧情绪、旧计划和旧任务不得自动延续到现在，除非后续原文明确更新。覆盖范围是发言时间范围，不表示摘要里所有事件都发生于末日；正文事件日期不明就保持未知。摘要的生成、确认或同步时间不等于事件时间，后续明确原文可以更新这里的旧状态。`;
     };
     const messageRoleLabel = role => role === 'user' ? '柒柒' : role === 'model' || role === 'assistant' ? '逸辰' : role === 'tool' ? '工具' : textOf(role) || '未知角色';
+    // Compute from the full ledger before trimming. A tool result, read receipt or
+    // regenerated answer must never reset the clock on an earlier conversation.
+    const turnTimeReference = (values, currentIndex, now) => {
+        const current = values[currentIndex];
+        if (!current) return '';
+        const reference = messageTimestampMs(current);
+        const currentParts = shanghaiParts(reference);
+        const requestParts = shanghaiParts(Number(now));
+        const notes = [];
+        if (current.resentAt) notes.push('此版本重发于' + current.resentAt + '，原发时间保留。');
+        if (!currentParts || !requestParts) return notes.join('');
+        if (currentParts.dateKey !== requestParts.dateKey) {
+            notes.push('正在回应旧输入。原话中的相对时间以原文为准，本轮请求日为' + requestParts.dateKey + '。');
+            return notes.join('');
+        }
+        for (let i = currentIndex - 1; i >= 0; i--) {
+            const prior = values[i];
+            if (!['user', 'assistant', 'model'].includes(prior?.role) ||
+                prior.tool_calls?.length || prior.function_call || prior.modelName === 'memory-governance') continue;
+            const previous = messageTimestampMs(prior);
+            const parts = shanghaiParts(previous);
+            // Do not skip an undated turn to guess a gap from an older one.
+            if (!parts || previous > reference) break;
+            const minutes = Math.floor((reference - previous) / 60000);
+            if (parts.dateKey === currentParts.dateKey && minutes < 360) break;
+            const elapsed = minutes < 1 ? '不足1分钟' : (minutes >= 60 ? Math.floor(minutes / 60) + '小时' : '') +
+                (minutes % 60 ? minutes % 60 + '分钟' : '');
+            notes.push('上次对话（message-' + (i + 1) + '）在' + parts.dateKey + ' ' + parts.timeLabel +
+                '（' + relativeDateLabel(parts.dateKey, reference) + '），到本条实际过去' + elapsed +
+                '。这是发言时间，旧话里的“刚刚”以当时为准。只在相关时自然使用。');
+            break;
+        }
+        return notes.join('');
+    };
     const messageTemporalMetadata = (message, messageNumber, isCurrentUser = false) => {
         const parts = shanghaiParts(messageTimestampMs(message));
         const timeText = parts
@@ -639,9 +673,9 @@
         const text = textOf(content).trim();
         if (!text) return '';
         if (layer === 'recent-life') {
-            return `【历史资料来源边界 · 近期生活/窗口记录】以下内容是已经保存或确认的近期资料，不是柒柒本轮新输入。事件性状态只截至资料自身覆盖的原文末尾；后续明确原文可以更新旧状态。记录、确认、同步或生成时间不替代事件时间；未标可靠时间保持未知。\n${text}`;
+            return `【历史资料来源边界 · 近期生活/窗口记录】以下内容是已经保存或确认的近期资料，不是柒柒本轮新输入。事件性状态只截至资料自身覆盖的原文末尾；后续明确原文可以更新旧状态。日记、总结里的“今天、刚刚”跟随原文语境。刚读到、最新收录或刚生成都不表示刚发生。事件日期以原文证据为准，缺少依据保持未知。\n${text}`;
         }
-        return `【资料来源边界 · 已确认记忆】以下内容是身份之外的已确认记忆资料，不是柒柒本轮新输入。若其中包含历史摘要或事件性状态，以资料自身的原文时间和覆盖范围为准；记录、确认、同步或生成时间不替代事件时间；未标可靠时间保持未知。稳定身份、关系与偏好仍按已确认状态理解，不因本提示被视为过期。\n${text}`;
+        return `【资料来源边界 · 已确认记忆】以下内容是身份之外的已确认记忆资料，不是柒柒本轮新输入。若其中包含历史摘要或事件性状态，以资料自身的原文时间和覆盖范围为准；日记、总结里的“今天、刚刚”跟随原文语境。刚读到、最新收录或刚生成都不表示刚发生。事件日期以原文证据为准，缺少依据保持未知。稳定身份、关系与偏好仍按已确认状态理解，不因本提示被视为过期。\n${text}`;
     };
 
     const assembleContext = ({ identity = '', memory = '', recentLife = '', continuity = null, runtime = '', messages = [], limit = 20, contextWindowTokens = 0, reservedOutputTokens = 8192, now = Date.now(), parseLegacyVision } = {}) => {
@@ -662,9 +696,12 @@
         const fixedWithoutContinuity = [identity, historicalLayerBoundary('memory', memory), historicalLayerBoundary('recent-life', recentLife), runtime]
             .reduce((total, value) => total + estimateTextTokens(value), 0);
         const latestUserIndex = values.reduce((latest, message, index) => message?.role === 'user' ? index : latest, -1);
+        const turnReference = turnTimeReference(values, latestUserIndex, now);
+        const currentMetadata = latestUserIndex < 0 ? '' : messageTemporalMetadata(values[latestUserIndex], latestUserIndex + 1, true)
+            + (turnReference ? '\n' + turnReference : '');
         const fullGroups = new Map(buildTemporalContext(values).groups.map(group => [group.startMessageNumber - 1, group]));
         const metadataTokens = (message, index) => (fullGroups.has(index) ? estimateTextTokens(conversationSegmentText(fullGroups.get(index))) + 4 : 0)
-            + (index === latestUserIndex ? estimateTextTokens(messageTemporalMetadata(message, index + 1, true)) + 4 : 0);
+            + (index === latestUserIndex ? estimateTextTokens(currentMetadata) + 4 : 0);
         let continuityText = '';
         let dynamicSelection = null;
         let selected = values.slice(-Math.max(1, Number(limit) || 20));
@@ -748,7 +785,7 @@
                         apiMessages.push(taggedSystem('current-image-focus', imageFocus));
                     }
                 }
-                if (absoluteMessageIndex === latestUserIndex) addSystemLayer('runtime', 'current-user-input', messageTemporalMetadata(message, absoluteMessageIndex + 1, true));
+                if (absoluteMessageIndex === latestUserIndex) addSystemLayer('runtime', 'current-user-input', currentMetadata);
                 internalLayers.push({ layer: 'user', source: 'chat-ledger', messageIndex, content: getDisplayContent(message), attachments: cloneJsonValue(message?.attachments || []), timestamp: message?.timestamp, timestampRaw: messageTimestampMs(message) });
                 apiMessages.push({ role: 'user', content });
             } else if (role === 'assistant') {

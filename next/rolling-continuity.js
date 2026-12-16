@@ -72,7 +72,7 @@
 
     const planNextSegment = (messages, segments, options = {}) => {
         const values = Array.isArray(messages) ? messages : [];
-        const baseCoveredThrough = Math.max(-1, Number(options.baseCoveredThrough) || -1);
+        const baseCoveredThrough = Number.isInteger(options.baseCoveredThrough) ? Math.max(-1, options.baseCoveredThrough) : -1;
         const valid = validSegments(values, segments).filter(item => item.toIndex > baseCoveredThrough);
         const startIndex = coveredThrough(valid, baseCoveredThrough) + 1;
         const keepTailMessages = Math.max(2, Number(options.keepTailMessages) || 6);

@@ -142,13 +142,24 @@
             role: String(sanitized.role || ''),
             content: String(sanitized.content || '')
         };
-        for (const key of ['id', 'timestamp', 'timestampRaw', 'modelName']) {
+        for (const key of ['id', 'timestamp', 'timestampRaw', 'modelName', 'editedAt', 'resentAt', 'currentVariantIndex']) {
             if (sanitized[key] !== undefined && sanitized[key] !== null) projected[key] = sanitized[key];
         }
         if (typeof sanitized.displayContent === 'string' && sanitized.displayContent !== projected.content) {
             projected.displayContent = sanitized.displayContent;
         }
         return projected;
+    };
+    // The tail is an optimization only. Verify the entire omitted sequence, and
+    // retain the original revision when the host asks to inspect the full branch.
+    const prefixSha256 = async messages => {
+        if (!messages.length) return '';
+        if (!global.crypto?.subtle || !global.TextEncoder) return null;
+        const rows = messages.map(m => [String(m?.id ?? ''), m?.role === 'model' ? 'assistant' : String(m?.role || ''),
+            String(m?.content || ''), String(m?.editedAt || ''), String(m?.resentAt || ''), Number(m?.currentVariantIndex || 0)]);
+        const bytes = new global.TextEncoder().encode(JSON.stringify(rows));
+        const digest = await global.crypto.subtle.digest('SHA-256', bytes);
+        return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
     };
     const requestSessionDelta = async item => {
         const session = item?.payload?.session;
@@ -158,7 +169,9 @@
         if (!session?.id || !localMessages || localMessages.length < 4) return null;
         const sanitizedSession = sessionPayloadForSync(session);
         const { messages: _messages, hostRevision: _hostRevision, ...sessionMeta } = sanitizedSession;
-        const sendTail = limit => request('/api/sync/session/tail', {
+        const sendTail = async limit => request('/api/sync/session/tail', {
+            totalMessageCount: localMessages.length,
+            prefixSha256: await prefixSha256(sanitizedSession.messages.slice(0, -limit)),
             sessionId: String(session.id),
             tailMessages: sanitizedSession.messages.slice(-limit).map(projectTailMessageForSync),
             sessionMeta,
@@ -177,6 +190,9 @@
             ? request('/api/sync/session/rewrite', bodyFor(item))
             : response;
         const first = await sendTail(SESSION_TAIL_MESSAGE_LIMIT);
+        if (first.status === 412 && first.data?.fullVerificationRequired === true) {
+            return request(item.path, bodyFor(item));
+        }
         if (first.status !== 412 || first.data?.tailMergeRequired !== true) return first;
         const hostEnd = first.data?.hostAnchorMessageCount;
         // 主机有效基线少于三个消息时，尾段接口没有可用的安全锚点；
@@ -187,7 +203,9 @@
         // 最多 12 条旧锚点；服务端仍逐条验证，真正分叉继续保留在本机队列。
         const recoveryLimit = Math.max(SESSION_TAIL_MESSAGE_LIMIT, localMessages.length - hostEnd + 12);
         if (recoveryLimit <= SESSION_TAIL_MESSAGE_LIMIT || recoveryLimit > MAX_RECOVERY_TAIL_MESSAGES) return tryVerifiedRewrite(first);
-        return tryVerifiedRewrite(await sendTail(recoveryLimit));
+        const recovery = await sendTail(recoveryLimit);
+        if (recovery.status === 412 && recovery.data?.fullVerificationRequired === true) return request(item.path, bodyFor(item));
+        return tryVerifiedRewrite(recovery);
     };
     const requestQueuedItem = async item => {
         if (item.kind === 'session') {
@@ -292,7 +310,7 @@
             }
             const pendingCount = await queueOperation(() => queue.pendingCount(), '统计待补传内容').catch(() => Math.max(0, initial.length - completed));
             const conflictCount = queue.getConflicts().length;
-            if (reclaimedForOfflineQueue) {
+            if (reclaimedForOfflineQueue && !pendingCount && !conflictCount) {
                 global.setTimeout?.(() => global.dispatchEvent?.(new global.CustomEvent('xingyue-host-reconciled')), 0);
             }
             if (!pendingCount) offlineContinuationActive = false;
@@ -481,6 +499,10 @@
         if (pendingBeforeHandoff) {
             publish({ state: 'saving', label: `主机数据：交接完成，正在先合并 ${pendingBeforeHandoff} 项本地内容…`, writer: response.data.writer, pendingCount: pendingBeforeHandoff });
             await flushQueue();
+            if (await queue.pendingCount() || queue.getConflicts().length) {
+                syncSuspendedUntil = 0;
+                throw new Error('本机仍有待补传或分叉记录，已暂停用主机记录替换本机窗口');
+            }
             const refreshed = await request('/api/sync/handoff', {});
             if (!refreshed.ok || !refreshed.data?.data) throw new Error(refreshed.data?.error || '本地内容补传后无法重新读取主机');
             response.data = refreshed.data;

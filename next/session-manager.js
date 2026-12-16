@@ -222,7 +222,11 @@
         if (Array.isArray(variant.toolContexts)) message.toolContexts = variant.toolContexts.map(item => ({ ...item }));
         message.reasoningContent = variant.reasoningContent || '';
         message.modelName = variant.modelName || message.modelName;
-        message.timestamp = variant.timestamp || message.timestamp;
+        // A restored branch owns its time. Never borrow another version's raw clock.
+        message.timestamp = variant.timestamp;
+        message.timestampRaw = variant.timestampRaw;
+        message.editedAt = variant.editedAt;
+        message.resentAt = variant.resentAt;
         nextMessages[messageIndex] = message;
 
         if (message.role === 'user') {
@@ -244,8 +248,11 @@
                 timestamp: message.timestamp
             }];
         const currentIndex = Number.isInteger(message.currentVariantIndex) ? message.currentVariantIndex : 0;
-        variants[currentIndex] = { ...variants[currentIndex], content, timestamp };
-        nextMessages[messageIndex] = { ...message, content, timestamp, variants, currentVariantIndex: currentIndex };
+        variants[currentIndex] = {
+            ...variants[currentIndex], content, displayContent: content,
+            timestamp: message.timestamp, timestampRaw: message.timestampRaw, editedAt: timestamp
+        };
+        nextMessages[messageIndex] = { ...message, content, displayContent: content, editedAt: timestamp, variants, currentVariantIndex: currentIndex };
         return nextMessages;
     };
 
@@ -260,6 +267,8 @@
         const currentIndex = Number.isInteger(message.currentVariantIndex) ? message.currentVariantIndex : 0;
         variants[currentIndex] = {
             ...variants[currentIndex],
+            timestamp: message.timestamp, timestampRaw: message.timestampRaw,
+            editedAt: message.editedAt, resentAt: message.resentAt,
             displayContent: Object.prototype.hasOwnProperty.call(message, 'displayContent') ? message.displayContent : message.content,
             attachments: Array.isArray(message.attachments) ? message.attachments.map(item => ({ ...item })) : [],
             toolContexts: Array.isArray(message.toolContexts) ? message.toolContexts.map(item => ({ ...item })) : [],
@@ -269,7 +278,8 @@
         variants.push({
             content,
             displayContent: content,
-            timestamp,
+            timestamp: message.timestamp, timestampRaw: message.timestampRaw,
+            editedAt: timestamp, resentAt: timestamp,
             attachments: Array.isArray(message.attachments) ? message.attachments.map(item => ({ ...item })) : [],
             toolContexts: [],
             futureMessages: []
@@ -279,7 +289,7 @@
             content,
             displayContent: content,
             toolContexts: [],
-            timestamp,
+            editedAt: timestamp, resentAt: timestamp,
             variants,
             currentVariantIndex: variantIndex
         };
