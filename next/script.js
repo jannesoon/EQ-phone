@@ -1273,7 +1273,7 @@ var BUBBLE_COLORS = [{
   bg: '#dcfce7',
   hover: '#bbf7d0'
 }];
-var UPDATE_VERSION = "v9.0.0-preview.4";
+var UPDATE_VERSION = "v9.0.0-preview.5";
 // ============================================
 
 // ================= IndexedDB 工具层（用于聊天记录，突破 localStorage 5MB 限制）=================
@@ -5838,12 +5838,12 @@ function App() {
                 _iterator5.f();
               }
               if ((boardData === null || boardData === void 0 ? void 0 : boardData.length) > 0) {
-                cache += "\n\n\u3010\u7559\u8A00\u677F \xB7 \u8FD1 24 \u5C0F\u65F6\uFF08".concat(boardData.length, " \u6761\uFF09\u3011\n").concat(boardData.map(fmtFull).join('\n---\n'));
+                cache += "\n\n\u3010\u7559\u8A00\u677F \xB7 \u8FD1 24 \u5C0F\u65F6\uFF08".concat(boardData.length, " \u6761\uFF09\u3011\n").concat(window.XingyueChatClient.limitActivity(boardData, fmtFull, 1600));
               }
               // diary 不再拼进旧 runtime 缓存；由 recent-life 动态筛选，避免固定篇数与重复注入。
               // 工作日志 3 条
               if ((worklogData === null || worklogData === void 0 ? void 0 : worklogData.length) > 0) {
-                cache += "\n\n\u3010\u5DE5\u4F5C\u65E5\u5FD7 \xB7 \u6700\u8FD1 ".concat(worklogData.length, " \u6761\u3011\n").concat(worklogData.map(fmtFull).join('\n---\n'));
+                cache += "\n\n\u3010\u5DE5\u4F5C\u65E5\u5FD7 \xB7 \u6700\u8FD1 ".concat(worklogData.length, " \u6761\u3011\n").concat(window.XingyueChatClient.limitActivity(worklogData, fmtFull, 800));
               }
               if (cache) {
                 setVaultPromptCache(cache);
@@ -7721,9 +7721,28 @@ const a4RollbackRef = useRef(null);
       // Parsing is read-only; never invoke the health/memory writers on a fragment.
       return parseHealthTag(text).text;
   };
-  const a5ReadCompletedReply = (data, controller, options = {}) => {
+  const a5WatchIdle = controller => {
+                if (!a5OwnsTurn(controller)) return;
+                const turn = activeTurnRef.current;
+                clearTimeout(turn.idleTimer);
+                turn.idleTimer = setTimeout(() => {
+                    if (a5OwnsTurn(controller) && !controller.signal.aborted && !turn.replyCommitted) {
+                        turn.timedOut = true;
+                        controller.abort();
+                    }
+                }, 120000);
+            };
+            const a5ReadCompletedReply = (data, controller, options = {}) => {
+                if (a5OwnsTurn(controller)) clearTimeout(activeTurnRef.current.idleTimer);
       a5AssertTurn(controller);
-      try { return window.XingyueChatClient.readCompletedReply(data, options); }
+      try {
+                    const tools = data?.choices?.[0]?.message?.tool_calls;
+                    activeTurnRef.current.usage = window.XingyueChatClient.readUsage(data);
+                    const reply = window.XingyueChatClient.readCompletedReply(data, options);
+                    if (!String(reply.content || '').trim() && !(options.allowTools && (tools?.length || reply.message?.tool_calls?.length)))
+                        throw Object.assign(new Error('没有收到正文'),{code:'A5_STREAM_EMPTY'});
+                    return reply;
+                }
       catch (error) {
           if (options.hide && error && typeof error === 'object') error.partial = '';
           throw error;
@@ -7755,13 +7774,13 @@ const a4RollbackRef = useRef(null);
           signal: controller.signal,
           onProgress: ({ text, reasoning }) => {
               a5AssertTurn(controller);
-              touchStreamSyncGuard(guard);
+              touchStreamSyncGuard(guard); a5WatchIdle(controller);
               if (hide) return;
               turn.partial = String(a5VisibleDraftText(text) || '');
               a5SetLiveReply({ controller, sessionId: turn.sessionId, text: turn.partial, reasoning });
           }
-      }).catch(error => {
-          if (hide && error && typeof error === 'object') error.partial = '';
+      }).finally(() => clearTimeout(turn.idleTimer)).catch(error => {
+                    if (hide && error && typeof error === 'object') error.partial = '';
           throw error;
       });
   };
@@ -7778,10 +7797,13 @@ const a4RollbackRef = useRef(null);
       abortStreamSyncGuard(guard);
       if (!a5OwnsTurn(controller)) return;
       const turn = activeTurnRef.current;
-      const stopped = controller.signal.aborted;
+      const stopped = controller.signal.aborted && !turn.timedOut;
       const parsedPartial = typeof failure?.partial === 'string' && failure.partial ? a5VisibleDraftText(failure.partial) : '';
       const text = String(parsedPartial || turn.partial || '');
-      const reason = stopped ? '已停止生成' :
+      const usage = failure?.usage || turn.usage || {};
+                const empty = ['A5_STREAM_EMPTY','UNIFIED_EMPTY_CONTENT'].includes(failure?.code);
+                const bill = [Number.isSafeInteger(usage.input) ? '输入 ' + usage.input : '',Number.isSafeInteger(usage.output) ? '输出 ' + usage.output : ''].filter(Boolean).join(' / ');
+                const reason = turn.timedOut ? '已连续 2 分钟没有新进展，本地已停止等待。上游可能已计费。' : stopped ? '已停止生成' :
           ({
               A5_STREAM_INTERRUPTED: '连接中断，未收到完整回复',
               A5_STREAM_ERROR: '服务报告流式回复失败',
@@ -7792,7 +7814,9 @@ const a4RollbackRef = useRef(null);
               GEMINI_CHAT_TITLE_YIELD_TIMEOUT: '主机尚未结束后台取名，消息未送入模型，可稍后重试',
               GEMINI_CHAT_ADMISSION_TIMEOUT: '主机尚未确认请求占用，消息未送入模型，可稍后重试',
               GEMINI_CHAT_BUSY: '主机已有聊天正在生成，没有重复送出消息',
-              A5_STREAM_EMPTY: '这次没有收到正文'
+              A5_RECOVERY_BLOCKED: '当前消息不能安全精简，未发出请求',
+                        A5_STREAM_EMPTY: '这次没有收到正文',
+                        UNIFIED_EMPTY_CONTENT: '这次没有收到正文'
           }[failure?.code] || '请求未完成');
       const stamp = a5RetryStamp(retryHistory);
       const key = String(turn.sessionId ?? '');
@@ -7800,7 +7824,10 @@ const a4RollbackRef = useRef(null);
           a5SetTurnDrafts(previous => {
               const prior = previous.get(key);
               const keptText = text || (stamp && prior?.stamp === stamp ? String(prior.text || '') : '');
-              return new Map(previous).set(key, { text: keptText, reason, stopped, stamp, tail: retryHistory?.at(-1)?.role, empty: failure?.code === 'A5_STREAM_EMPTY' });
+              const locked = !!turn.timedOut || !!turn.recovery || (prior?.stamp === stamp && !!prior?.locked);
+                        const notice = reason + (empty ? (bill ? '（接口报告 ' + bill + ' token）' : '') + '。本次可能已计费。' : '')
+                            + (locked ? '已暂停本条重试，请先检查模型通道。' : '');
+                        return new Map(previous).set(key, { text: keptText, reason:notice, stopped, stamp, tail:retryHistory?.at(-1)?.role, empty, locked });
           });
       }
       if (currentSessionIdRef.current === turn.sessionId) {
@@ -7889,15 +7916,15 @@ const a4RollbackRef = useRef(null);
                     return React.createElement('div',{role:'status','aria-label':'回复状态',
                         style:{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap',fontSize:'13px',margin:'4px 0 12px',color:'inherit'}},
                         React.createElement('span',null,failed.reason),
-                        React.createElement('button',{type:'button',className:buttonStyle,disabled:isLoading,
-                            onClick:()=>{if (currentSessionIdRef.current===currentSessionId && failed.stamp===a5RetryStamp(messagesRef.current)) void handleRegenerate({plainRetry:failed.empty===true});}},'重试回复'),
+                        failed.locked ? null : React.createElement('button',{type:'button',className:buttonStyle,disabled:isLoading,
+                            onClick:()=>{if (currentSessionIdRef.current===currentSessionId && failed.stamp===a5RetryStamp(messagesRef.current)) void handleRegenerate({plainRetry:failed.empty===true});}},failed.empty?'精简重试一次':'重试回复'),
                         React.createElement('button',{type:'button',className:buttonStyle,onClick:()=>a5ForgetTurnDraft(currentSessionId)},'收起'));
                 }
                 return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-amber-50 p-3 text-sm', 'aria-label': '未完成的回复草稿' },
           React.createElement('strong', null, failed.reason + (failed.text ? ' · 未保存到聊天' : '')),
           failed.text ? React.createElement('p', { className: 'max-h-36 overflow-y-auto whitespace-pre-wrap break-words' }, failed.text) : null,
           React.createElement('div', { className: 'mt-2 flex flex-wrap gap-2' },
-              retryable ? React.createElement('button', { type: 'button', className: buttonStyle, disabled: isLoading,
+              retryable && !failed.locked ? React.createElement('button', { type: 'button', className: buttonStyle, disabled: isLoading,
                   onClick: () => {
                       if (currentSessionIdRef.current === currentSessionId && failed.stamp === a5RetryStamp(messagesRef.current)) void handleRegenerate();
                   }
@@ -7956,7 +7983,7 @@ const a4RollbackRef = useRef(null);
         });
       });
     }
-    clearTimeout(turn.waitTimer); a5SetLongWait(null);
+    clearTimeout(turn.idleTimer); clearTimeout(turn.waitTimer); a5SetLongWait(null);
                 a5SetLiveReply(previous => previous?.controller === controller ? null : previous);
     activeTurnRef.current = null;
     chatAbortControllerRef.current = null;
@@ -12528,7 +12555,7 @@ const renderA4SavedHealthVersions = () => {
                       }
                       attempt = 0;
                     case 4:
-                      if (!(attempt < (historyTurn.active() ? 1 : 2))) {
+                      if (!(attempt < 1)) {
                         _context76.next = 35;
                         break;
                       }
@@ -12593,6 +12620,7 @@ const renderA4SavedHealthVersions = () => {
                     case 20:
                       _context76.t1 = _context76.sent;
                       parsed = (0, _context76.t0)(_context76.t1);
+                        if (!String(parsed.content || '').trim()) throw Object.assign(new Error('没有收到正文'), {code:'A5_STREAM_EMPTY'});
                       _context76.next = 29;
                       break;
                     case 24:
@@ -13204,7 +13232,11 @@ const renderA4SavedHealthVersions = () => {
       const previousMessagesForTitle = messages;
       beginWindowTurn(streamSessionId, requestController);
       let streamSnapshot = newHistoryForAPI;
-      const requestChatForTurn = route.request;
+      const requestChatForTurn = args => {
+                    a5AssertTurn(requestController);
+                    a5WatchIdle(requestController);
+                    return route.request(args);
+                };
       const turnStreamOutput = route.useUnifiedChat ? false : config.streamOutput;
       let streamSyncGuard = null;
 
@@ -13283,6 +13315,12 @@ const renderA4SavedHealthVersions = () => {
   };
 
   const handleRegenerate = async ({plainRetry=false} = {}) => {
+                const issue = a5TurnDrafts.get(String(currentSessionId ?? ''));
+                if (issue && issue.stamp === a5RetryStamp(messages) && (issue.tail ? issue.tail === messages.at(-1)?.role : messages.at(-1)?.role !== 'model')) {
+                    if (issue.locked) { showToast('本条已暂停重试，请先检查模型通道'); return; }
+                    plainRetry = plainRetry || issue.empty === true;
+                }
+                if (plainRetry && (!issue || issue.stamp !== a5RetryStamp(messages))) return;
       if (isLoading || chatAbortControllerRef.current || editingMessageIndex !== null || messages.length === 0) return;
       if (!window.XingyueHostSync?.isLocalWriter?.()) { showToast('当前设备为只读，先切换为可继续聊天的设备'); return; }
       let newMessages = [...messages];
@@ -13295,7 +13333,8 @@ const renderA4SavedHealthVersions = () => {
           showToast('原视频不会随重新生成自动重传；请重新选择原片后再发送。');
           return;
       }
-      const route = await a5ResolveRoute();
+      if (plainRetry && !window.confirm('会再发送一次请求，可能再次扣费。只带核心身份、记忆和近期对话，不调用工具或自动取名。继续吗？')) return;
+                const route = await a5ResolveRoute();
       if (!route || chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages
           || !window.XingyueHostSync?.isLocalWriter?.()) return;
       const streamSessionId = currentSessionId;
@@ -13303,7 +13342,12 @@ const renderA4SavedHealthVersions = () => {
       if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
       const previousMessagesForTitle = messages;
       beginWindowTurn(streamSessionId, requestController);
-      const requestChatForTurn = route.request;
+                activeTurnRef.current.recovery = plainRetry;
+      const requestChatForTurn = args => {
+                    a5AssertTurn(requestController);
+                    a5WatchIdle(requestController);
+                    return route.request(args);
+                };
       const turnStreamOutput = (route.useUnifiedChat || plainRetry) ? false : config.streamOutput;
       let streamSyncGuard = null;
 
@@ -13330,6 +13374,7 @@ const renderA4SavedHealthVersions = () => {
       try {
           const { url, headers, payload } = await generatePayload(newMessages, true);
                     delete payload.tools; delete payload.tool_choice; payload.stream=Boolean(turnStreamOutput);
+                    if (plainRetry) payload.messages = window.XingyueChatClient.plainRecovery(payload.messages);
           if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
           const response = await requestChatForTurn({ url, headers, payload, signal: requestController.signal });
           
@@ -13340,7 +13385,7 @@ const renderA4SavedHealthVersions = () => {
               const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
               if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
               a5RequireBody(aiText);
-              aiText = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newMessages.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+              aiText = plainRetry ? a5VisibleDraftText(aiText) : await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newMessages.length + 1, request: { payload, url, headers, signal: requestController.signal } });
                         a5RequireBody(aiText);
               const finalMsgs = (streamSnapshot || streamingStartMessages).map((message, index, allMessages) => {
                   if (index !== allMessages.length - 1 || message?.role !== 'model') return message;
@@ -13395,7 +13440,7 @@ const renderA4SavedHealthVersions = () => {
               }, streamSyncGuard);
               a5ForgetTurnDraft(streamSessionId);
           }
-          a5MaybeNameFirstReply(streamSessionId, previousMessagesForTitle, streamSnapshot, route);
+          if (!plainRetry) a5MaybeNameFirstReply(streamSessionId, previousMessagesForTitle, streamSnapshot, route);
       } catch (err) {
           a5MarkTurnFailure(requestController, err, messages, streamSyncGuard);
       } finally {
@@ -13765,7 +13810,11 @@ const renderA4SavedHealthVersions = () => {
               return;
           }
 
-          const requestChatForTurn = route.request;
+          const requestChatForTurn = args => {
+                    a5AssertTurn(requestController);
+                    a5WatchIdle(requestController);
+                    return route.request(args);
+                };
           // The existing formal tool loop is non-streaming by design. The
           // unified adapter returns the same OpenAI message/tool_call shape;
           // forcing this local turn to JSON keeps tool continuations intact

@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-17T13:34:59.815Z",
+  "generatedAt": "2026-12-17T16:12:44.783Z",
   "entrypoint": "index.html",
   "outputRoot": ".",
   "sourceRoots": [
@@ -9,7 +9,7 @@
     "cloud-candidate/static"
   ],
   "parameters": {
-    "releaseVersion": "phone-r21",
+    "releaseVersion": "phone-r22",
     "apiBase": "https://jeeapoehmvwpsujsfhao.supabase.co/functions/v1/yunshufang-web-api",
     "agentBase": "https://desktop-8i3jek4.taild484c1.ts.net/mobile-host",
     "hostConnectionAvailable": false,
@@ -62,8 +62,8 @@
     },
     {
       "path": "chat-client.js",
-      "bytes": 24882,
-      "sha256": "d5f1fa3d055cb4187b544c2b664576e9553ba2b3f705932e17581b791e05b8cc"
+      "bytes": 28620,
+      "sha256": "9138453221886c8c3eb04bb389e333bc21a029b49973bd6249116f64657fab85"
     },
     {
       "path": "cloud-library.js",
@@ -123,12 +123,12 @@
     {
       "path": "index.html",
       "bytes": 10691,
-      "sha256": "0d2f7b99209bfc966febd1f6d69fc769d3b6cdf09d87552bf1a3e169d24a5ec4"
+      "sha256": "80904a3468dfc3414e7956e9f59950759567274eb6d62cff88b8f609e572d6d0"
     },
     {
       "path": "library/app.js",
       "bytes": 152060,
-      "sha256": "caa081d544721a70a08f9f9aa00a2e7c28ad231840474bbf8451af7b4f5c2571"
+      "sha256": "b5bef7d4033e7fa365eb71c1ee3e8040fc0bf95e2ff0d547feffd6dfdb704eba"
     },
     {
       "path": "library/assets/doctor-office-clean.png",
@@ -173,7 +173,7 @@
     {
       "path": "library/auth-client.js",
       "bytes": 3060,
-      "sha256": "b2922c242510aa9f49aca2911e0a89a6f59f973b68eff213c8575570481f5d33"
+      "sha256": "c51cdb17e0cb890b9b1aafabacf874f319ec9a42510a0d42111f06903804e4d8"
     },
     {
       "path": "library/cloud-view.css",
@@ -193,17 +193,17 @@
     {
       "path": "library/gate.html",
       "bytes": 5890,
-      "sha256": "c321519b2948d0bc0488708389ce4eb489c5526ab95af487eab354317e5b2b89"
+      "sha256": "6219bbe338ba2423b836d2e5371e21a85da7d1cd06780a067033d77bcd0f5dc4"
     },
     {
       "path": "library/gate.js",
       "bytes": 4433,
-      "sha256": "3a4b5d09fc77fac5b4b78f1849adf983d1f3fb332b96eac8c1cfbff682e9062d"
+      "sha256": "6d8207afaaac984bd2cfb55432b678a6178345df4497cc2b6b7899a292e0e1c9"
     },
     {
       "path": "library/index.html",
       "bytes": 10837,
-      "sha256": "f7b7f43b8401b1816c4596c7dd6bcd454de78aabe4b247e6c465fa77966b90cc"
+      "sha256": "6e7e0ad63b403ed50d6b2b717e8cb1721e2ec6ce33c9abac17c1b3ad3e35b8f6"
     },
     {
       "path": "library/phone-refinements.css",
@@ -223,7 +223,7 @@
     {
       "path": "library/transport.js",
       "bytes": 9184,
-      "sha256": "10d7ea403dbdd128c66da7b8e130fad583cbe781e6fe69deec75126254ffb1a1"
+      "sha256": "c96c69cc1cd19aa79c85cbffdece3021aded99094c48cf3668e2ef6ee44d5229"
     },
     {
       "path": "manifest.json",
@@ -278,7 +278,7 @@
     {
       "path": "mobile-integration.css",
       "bytes": 30821,
-      "sha256": "c64cca8e0cf4f358eccc9a0e459225adfb80185e64519207ed4ed46f47548cf3"
+      "sha256": "72f2f975c723efeea339f8d61af535d155535965636f1c5e92f0387304db3edd"
     },
     {
       "path": "mobile-library.js",
@@ -288,7 +288,7 @@
     {
       "path": "mobile-runtime.js",
       "bytes": 664,
-      "sha256": "d9b9105e719be39cac3c5ddb5bdba5f73e99f3e21e8157d6e11c92d971a6255b"
+      "sha256": "a04959c8c370592eecf0054719862980200e1bd101120608a412a8d4a5fda231"
     },
     {
       "path": "openai-compatible.js",
@@ -318,7 +318,7 @@
     {
       "path": "phone-sw.js",
       "bytes": 8679,
-      "sha256": "766e0a66df0f40d8da26136434b75d6c9a9760ad02f610b18ae05684d6846fac"
+      "sha256": "6f199da3325dda3f13019f8e35c03e3eec60ba9cb13a80bf4b6f19d6c2740a9b"
     },
     {
       "path": "phone-themes.css",
@@ -357,8 +357,8 @@
     },
     {
       "path": "script.js",
-      "bytes": 1065219,
-      "sha256": "6223c630cc731d6f5b158c2e8b6ca740d15eb849359e16f4bbb748f860a2043c"
+      "bytes": 1069133,
+      "sha256": "8005d9523aaa6a911b9b7ef56e511316f774980a853cc89bbfe470e6aa827677"
     },
     {
       "path": "session-checkpoint-panel.js",

@@ -7,7 +7,72 @@
     const UNIFIED_CANCEL_PATH = '/api/chat/cancel';
     const MAX_VIDEO_BYTES = 25 * 1024 * 1024;
 
+    // Only integer counters and a small set of status flags reach the UI.
+    // Do not store request bodies, reasoning, API credentials or raw response frames.
+    const readUsage = (frame, previous = {}) => {
+        const usage = frame?.usage ?? frame?.response?.usage ?? frame?.message?.usage;
+        const next = { ...previous };
+        for (const [name, n] of [['input', usage?.prompt_tokens ?? usage?.input_tokens],
+            ['output', usage?.completion_tokens ?? usage?.output_tokens]]) {
+            if (Number.isSafeInteger(n) && n >= 0) next[name] = n;
+        }
+        return next;
+    };
+    const meter = value => {
+        const s = String(value || '');
+        const wide = (s.match(/[^\x00-\x7f]/g) || []).length;
+        return wide + Math.ceil((s.length-wide)/3);
+    };
+    // Budget optional activity by whole record. The formal identity, relationship
+    // anchors, confirmed memory and original chat database are never edited here.
+    const limitActivity = (items, render, budget) => {
+        let used = 0, omitted = 0;
+        const rows = [];
+        for (const item of items) {
+            const value = render(item);
+            const cost = meter(value) + 4;
+            if (used + cost > budget) { omitted++; continue; }
+            rows.push(value); used += cost;
+        }
+        if (omitted) rows.push('另有 ' + omitted + ' 条动态未预载，需要时按原权限查阅。');
+        return rows.join('\n---\n');
+    };
+    const plainRecovery = (messages) => {
+        const list = Array.isArray(messages) ? messages : [];
+        const head = [], tail = [];
+        let used = 0;
+        const tag = row => row?.role === 'system' && typeof row.content === 'string'
+            ? /^【上下文来源：([^】]+)】/.exec(row.content)?.[1] : '';
+        for (const row of list) {
+            const source = tag(row);
+            if (['identity','memory','message-time-axis','image-context-boundary'].includes(source)
+                || (row.role === 'system' && String(row.content).startsWith('资料边界：'))) head.push(row);
+        }
+        head.push({role:'system',content:'这次仅作一次文字回复。当前上下文只包含核心资料和部分近期对话，未调用其他工具。请直接回应用户最后一句，不输出工具或写入标记，不编造未提供的记忆。'});
+        for (let i=list.length-1; i>=0; --i) {
+            const row=list[i];
+            if (row.role === 'system') {
+                if (tag(row)==='conversation-time-segment' && tail.length) tail.unshift(row);
+                continue;
+            }
+            if (!['user','assistant'].includes(row.role) || row.tool_calls || row.function_call) break;
+            const cost = meter(typeof row.content==='string'?row.content:JSON.stringify(row.content))+12;
+            if (tail.length && (used+cost>6000 || tail.length>=14)) break;
+            used+=cost;tail.unshift(row);
+        }
+        while(tail.length && tail[0].role==='assistant')tail.shift();
+        if (tail.at(-1)?.role!=='user' || tail.at(-1)!==[...list].reverse().find(x=>x.role==='user')) {
+            throw Object.assign(new Error('当前消息无法安全精简'),{code:'A5_RECOVERY_BLOCKED'});
+        }
+        return [...head,...tail];
+    };
+
+
     const request = async ({ url, headers, payload, signal }) => {
+        // Match the 8192 reserved output budget on the affected direct route.
+        // This is a ceiling, not a guarantee that the relay returns text.
+        if (/claude/i.test(payload?.model || '') && payload.max_tokens == null && payload.max_completion_tokens == null)
+            payload = { ...payload, max_tokens: 8192 };
         const response = await fetch(url, {
             method: 'POST',
             headers,
@@ -153,7 +218,7 @@
         const reader = body.getReader();
         const decoder = new TextDecoder('utf-8');
         let buffer = '', event = '', incomplete = '', text = '', reasoning = '';
-        let ended = false, terminal = false, exhausted = false;
+        let ended = false, terminal = false, exhausted = false, usage = {};
         const consume = line => {
             line = line.trimStart();
             if (!line) {
@@ -181,6 +246,7 @@
                 return;
             }
             incomplete = '';
+            usage = readUsage(data, usage);
             const error = chatFrameError(data, event);
             if (error) {
                 const latest = data?.choices?.[0]?.delta?.content;
@@ -241,7 +307,7 @@
                 }
             }
             checkAbort(signal);
-            if (!text.trim()) throw streamError('A5_STREAM_EMPTY', '已收到完成帧，但没有回复正文');
+            if (!text.trim()) throw Object.assign(streamError('A5_STREAM_EMPTY', '已收到完成帧，但没有回复正文'), { usage });
             return { text, reasoning };
         } finally {
             if (!exhausted) {
@@ -452,6 +518,7 @@
     };
 
     window.XingyueChatClient = {
+        readUsage, limitActivity, plainRecovery,
         request,
         readMessage,
         readStreamLine,
