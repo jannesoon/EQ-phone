@@ -22,6 +22,8 @@
     };
 
     const readMessage = (data) => {
+        const error = chatFrameError(data);
+        if (error) throw streamError('A5_RESPONSE_ERROR', error);
         const message = data?.choices?.[0]?.message;
         return {
             content: message?.content || '',
@@ -53,6 +55,189 @@
         if (signal?.aborted) throw createAbortError();
     };
 
+
+    // Ordinary OpenAI-compatible traffic is the only streaming route. IPC host
+    // chat returns a JSON transaction. Neither transport auto-resubmits.
+    const chatFrameError = (data, event = '') => {
+        if (typeof data === 'string') return event === 'error' ? data : '';
+        const raw = data?.error || data?.response?.error || data?.choices?.[0]?.error;
+        if (raw) return typeof raw === 'string' ? raw : (raw.message || raw.code || '服务返回了错误');
+        const type = String(data?.type || data?.object || event).toLowerCase();
+        if (data?.ok === false || event === 'error' || /^(error|response\.failed|response\.error|message_error)$/.test(type)
+            || data?.status === 'failed' || (data?.code && data?.message && !data?.choices)) {
+            return data?.message || data?.code || '服务返回了错误';
+        }
+        return '';
+    };
+
+    const streamError = (code, message, cause) => Object.assign(new Error(String(message)), { code, cause });
+
+
+    const finishMarker = data => data?.choices?.[0]?.finish_reason ?? data?.finishReason
+        ?? data?.finish_reason ?? data?.stop_reason ?? data?.response?.incomplete_details?.reason
+        ?? data?.incomplete_details?.reason ?? data?.response?.status ?? data?.status ?? '';
+    const normalizeFinish = value => String(value || '').trim().toLowerCase().replace(/-/g, '_');
+    const partialReply = data => {
+        const value = data?.choices?.[0]?.message?.content ?? data?.text ?? data?.content ?? data?.message?.content;
+        return typeof value === 'string' ? value : '';
+    };
+    // Apply one classification before the response can be treated as a finished assistant message.
+    // Missing and unrecognized markers remain compatible with existing JSON providers; an SSE EOF
+    // still needs its normal [DONE] frame or a recognized terminal marker.
+    const classifyFinish = value => {
+        const finish = normalizeFinish(value);
+        if (/^(error|failed|failure|errored|response\.failed)$/.test(finish)) {
+            return { code: 'A5_STREAM_ERROR', message: '服务报告回复失败，未完整生成' };
+        }
+        if (/^(length|max_tokens|max_output_tokens|token_limit|incomplete)$/.test(finish)) {
+            return { code: 'A5_STREAM_INCOMPLETE', message: '模型提前结束，回复未完整生成' };
+        }
+        if (/^(content_filter|content_filtered|contentfilter|safety|blocked)$/.test(finish)) {
+            return { code: 'A5_STREAM_FILTERED', message: '服务拦截了回复，未完整生成' };
+        }
+        if (/^(cancel|cancelled|canceled|abort|aborted|interrupted)$/.test(finish)) {
+            return { code: 'A5_STREAM_CANCELLED', message: '服务中止了回复，未完整生成' };
+        }
+        return { terminal: /^(stop|end_turn|complete|completed|eos|tool_calls|function_call|stop_sequence)$/.test(finish) };
+    };
+    const explicitFinishError = data => {
+        const candidates = [data?.choices?.[0]?.finish_reason, data?.finishReason, data?.finish_reason, data?.stop_reason,
+            data?.response?.incomplete_details?.reason, data?.incomplete_details?.reason,
+            data?.response?.status, data?.status, data?.response?.finish_reason];
+        for (const marker of candidates) {
+            const result = classifyFinish(marker);
+            if (result.code) return result;
+        }
+        return null;
+    };
+    const tagPartial = (error, text) => Object.assign(error, { partial: typeof text === 'string' ? text : '' });
+
+    const readCompletedReply = (data, { unified = false, allowTools = false } = {}) => {
+        const text = partialReply(data);
+        const frameError = chatFrameError(data);
+        if (frameError) throw tagPartial(streamError('A5_RESPONSE_ERROR', frameError), text);
+        const bad = explicitFinishError(data);
+        if (bad) throw tagPartial(streamError(bad.code, bad.message), text);
+        const parsed = unified ? readUnifiedMessage(data) : readMessage(data);
+        const finish = normalizeFinish(parsed.finishReason || finishMarker(data));
+        if (!allowTools && /^(tool_calls|function_call)$/.test(finish)
+            && !String(parsed.content || '').trim() && !String(parsed.reasoningContent || '').trim()) {
+            throw tagPartial(streamError('A5_STREAM_EMPTY', '当前回复没有可显示正文'), text);
+        }
+        return parsed;
+    };
+
+    const readChatSse = async (body, { signal, onProgress } = {}) => {
+        checkAbort(signal);
+        if (!body || typeof body.getReader !== 'function') {
+            throw streamError('A5_STREAM_INTERRUPTED', '没有收到可读的回复流');
+        }
+        const reader = body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '', event = '', incomplete = '', text = '', reasoning = '';
+        let ended = false, terminal = false, exhausted = false;
+        const consume = line => {
+            line = line.trimStart();
+            if (!line) {
+                if (incomplete) throw streamError(event === 'error' ? 'A5_STREAM_ERROR' : 'A5_STREAM_INTERRUPTED', '无法读取流式回应');
+                if (/^(done|message_stop|response\.completed)$/.test(event)) ended = true;
+                if (event === 'error') throw streamError('A5_STREAM_ERROR', '服务返回了错误');
+                event = '';
+                return;
+            }
+            if (line.startsWith(':')) return;
+            if (line.startsWith('event:')) { event = line.slice(6).trim().toLowerCase(); return; }
+            if (!line.startsWith('data:')) return;
+            const row = line.slice(5).replace(/^ /, '');
+            const content = (incomplete ? incomplete + '\n' : '') + row;
+            if (content.trim() === '[DONE]') {
+                if (event === 'error') throw streamError('A5_STREAM_ERROR', '服务返回了错误');
+                incomplete = ''; ended = true; return;
+            }
+            if (!content.trim()) return;
+            let data;
+            try { data = JSON.parse(content); }
+            catch (error) {
+                if (event === 'error') throw streamError('A5_STREAM_ERROR', '服务返回了错误', error);
+                incomplete = content;
+                return;
+            }
+            incomplete = '';
+            const error = chatFrameError(data, event);
+            if (error) {
+                const latest = data?.choices?.[0]?.delta?.content;
+                throw tagPartial(streamError('A5_STREAM_ERROR', error), text + (typeof latest === 'string' ? latest : partialReply(data)));
+            }
+            const first = data?.choices?.[0];
+            const delta = first?.delta;
+            if (typeof delta?.content === 'string') text += delta.content;
+            if (typeof delta?.reasoning_content === 'string') reasoning += delta.reasoning_content;
+            if (delta && (delta.content || delta.reasoning_content)) onProgress?.({ text, reasoning });
+            const invalid = explicitFinishError(data);
+            if (invalid) throw tagPartial(streamError(invalid.code, invalid.message), text);
+            terminal = classifyFinish(finishMarker(data)).terminal || terminal;
+            if (/^(done|message_stop|response\.completed)$/.test(String(data?.type || event))) ended = true;
+        };
+        const readNext = () => {
+            if (!signal) return reader.read();
+            return new Promise((resolve, reject) => {
+                const detach = () => signal.removeEventListener('abort', stop);
+                const stop = () => { detach(); reject(createAbortError()); };
+                signal.addEventListener('abort', stop, { once: true });
+                if (signal.aborted) { stop(); return; }
+                Promise.resolve().then(() => {
+                    checkAbort(signal);
+                    return reader.read();
+                }).then(
+                    chunk => { detach(); resolve(chunk); },
+                    error => { detach(); reject(error); }
+                );
+            });
+        };
+        try {
+            while (!ended) {
+                let chunk;
+                try { chunk = await readNext(); }
+                catch (error) {
+                    checkAbort(signal);
+                    throw streamError('A5_STREAM_INTERRUPTED', '连接中断，回复未完整生成', error);
+                }
+                checkAbort(signal);
+                if (chunk.done) {
+                    exhausted = true;
+                    buffer += decoder.decode();
+                    if (buffer) consume(buffer.replace(/\r$/, ''));
+                    if (!ended && (incomplete || !terminal)) throw streamError('A5_STREAM_INTERRUPTED', '连接提前断开，未收到完成帧');
+                    break;
+                }
+                buffer += decoder.decode(chunk.value, { stream: true });
+                const lines = buffer.split('\n');
+                buffer = lines.pop();
+                for (const line of lines) {
+                    checkAbort(signal);
+                    consume(line.replace(/\r$/, ''));
+                    if (ended) break;
+                }
+            }
+            checkAbort(signal);
+            if (!text.trim() && !reasoning.trim()) throw streamError('A5_STREAM_EMPTY', '已收到完成帧，但没有回复正文');
+            return { text, reasoning };
+        } finally {
+            if (!exhausted) {
+                try { Promise.resolve(reader.cancel()).catch(() => {}); } catch (_) { /* best effort */ }
+            }
+            try { reader.releaseLock(); } catch (_) { /* best effort */ }
+        }
+    };
+
+    const shouldSubmitComposer = (event, { isMobile = false, isLoading = false, composing = false } = {}) => {
+        const native = event?.nativeEvent || event;
+        return Boolean(event?.key === 'Enter' && !isMobile && !isLoading && !composing
+            && !event.shiftKey && !event.repeat && !native?.repeat
+            && !event.isComposing && !native?.isComposing
+            && event.keyCode !== 229 && event.which !== 229 && native?.keyCode !== 229 && native?.which !== 229);
+    };
+
     const normalizeResponseError = (response, data) => {
         const body = data && typeof data === 'object' ? data : {};
         const raw = body.error;
@@ -64,16 +249,16 @@
         error.code = body.code || raw?.code || '';
         error.status = Number(response?.status) || 0;
         error.serverMessage = String(message);
-        return error;
+        return tagPartial(error, partialReply(body));
     };
 
     const readUnifiedMessage = data => {
         const choicesMessage = data?.choices?.[0]?.message;
         return {
-            content: String(data?.text ?? choicesMessage?.content ?? ''),
+            content: String(data?.text ?? choicesMessage?.content ?? data?.content ?? data?.message?.content ?? ''),
             reasoningContent: String(data?.reasoningContent ?? data?.reasoning_content ?? choicesMessage?.reasoning_content ?? ''),
             message: choicesMessage || data?.message || null,
-            finishReason: String(data?.finishReason ?? data?.finish_reason ?? data?.choices?.[0]?.finish_reason ?? ''),
+            finishReason: String(finishMarker(data)),
             model: String(data?.model || ''),
             turnCalls: Number.isFinite(Number(data?.turnCalls)) ? Number(data.turnCalls) : undefined,
             transport: String(data?.transport || '')
@@ -154,7 +339,7 @@
             return parts.join('');
         };
 
-        const chat = async ({ messages = [], text = '', video = null, images = [], tools = undefined, toolChoice = undefined, options: requestOptions = {}, requestId, signal, onProgress } = {}) => {
+        const chat = async ({ messages = [], text = '', video = null, images = [], tools = undefined, toolChoice = undefined, options: requestOptions = {}, requestId, requestKind, signal, onProgress } = {}) => {
             const clientRequestId = requestId || globalThis.crypto?.randomUUID?.() || `unified-${Date.now()}-${Math.random().toString(36).slice(2)}`;
             const payload = {
                 messages: Array.isArray(messages) ? messages : [],
@@ -168,6 +353,7 @@
                 // for newer adapters and make the contract self-describing.
                 requestId: clientRequestId,
                 clientRequestId,
+                ...(requestKind === 'title' ? { requestKind: 'title' } : {}),
                 question: String(text || ''),
                 text: String(text || ''),
                 payload,
@@ -197,7 +383,7 @@
                 const data = await post(chatPath, body, signal);
                 checkAbort(signal);
                 onProgress?.({ stage: 'completed', message: '统一模型已完成回复' });
-                const parsed = readUnifiedMessage(data);
+                const parsed = readCompletedReply(data, { unified: true, allowTools: true });
                 const hasToolCalls = Array.isArray(parsed.message?.tool_calls) && parsed.message.tool_calls.length > 0;
                 if (!parsed.content.trim() && !hasToolCalls) throw Object.assign(new Error('统一模型没有返回可显示正文'), { code: 'UNIFIED_EMPTY_CONTENT' });
                 return { ...data, ...parsed, requestId: clientRequestId };
@@ -219,7 +405,7 @@
         const textFromContent = content => Array.isArray(content)
             ? content.filter(part => part?.type === 'text').map(part => String(part.text || '')).join('\n')
             : String(content ?? '');
-        const request = async ({ payload = {}, signal, onProgress } = {}) => {
+        const request = async ({ payload = {}, signal, onProgress, requestKind } = {}) => {
             const messages = Array.isArray(payload?.messages) ? payload.messages : [];
             const latest = [...messages].reverse().find(message => message?.role === 'user');
             const text = textFromContent(latest?.content).trim();
@@ -230,6 +416,7 @@
                 toolChoice: payload?.tool_choice,
                 options: { ...payload, stream: false },
                 requestId: payload?.requestId,
+                requestKind,
                 signal,
                 onProgress
             });
@@ -247,6 +434,9 @@
         request,
         readMessage,
         readStreamLine,
+        readChatSse,
+        readCompletedReply,
+        shouldSubmitComposer,
         readUnifiedMessage,
         isAbortError,
         createUnifiedClient,

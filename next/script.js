@@ -153,9 +153,9 @@ var _window$XingyueChatCl = window.XingyueChatClient,
 var _window$XingyueSessio = window.XingyueSessions,
   createSessionId = _window$XingyueSessio.createSessionId,
   titleFromMessages = _window$XingyueSessio.titleFromMessages,
-  normalizeSession = _window$XingyueSessio.normalizeSession,
-  preserveSessionMetadata = _window$XingyueSessio.preserveSessionMetadata,
-  upsertSessionList = _window$XingyueSessio.upsertSessionList,
+  normalizeSessionForDisplay = _window$XingyueSessio.normalizeSession,
+  preserveSessionMetadataForDisplay = _window$XingyueSessio.preserveSessionMetadata,
+  upsertSessionListForDisplay = _window$XingyueSessio.upsertSessionList,
   removeSession = _window$XingyueSessio.removeSession,
   filterSessionsByView = _window$XingyueSessio.filterSessionsByView,
   summarizeSessionForArchive = _window$XingyueSessio.summarizeSessionForArchive,
@@ -230,6 +230,23 @@ var _window$XingyueBackup = window.XingyueBackup,
   createAutomaticBackupPackage = _window$XingyueBackup.createAutomaticBackupPackage,
   createRestoreCollections = _window$XingyueBackup.createRestoreCollections,
   writeStorageBatch = _window$XingyueBackup.writeStorageBatch;
+const a4SessionCreation = window.XingyueBackup;
+const normalizeSession = session => a4SessionCreation.stampSessionCreation(normalizeSessionForDisplay(session),session);
+const preserveSessionMetadata = (session,known) => a4SessionCreation.stampSessionCreation(
+    preserveSessionMetadataForDisplay(session,known),known,session
+);
+const upsertSessionList = (sessions,incoming) => {
+    const original = new Map((Array.isArray(sessions)?sessions:[]).map(row=>[String(row.id),row]));
+    const incomingId = incoming && incoming.id != null ? String(incoming.id) : null;
+    return upsertSessionListForDisplay(sessions,incoming).map(row=>{
+        const id=String(row.id), previous=original.get(id);
+        const proposed=incoming && (id===incomingId || (incomingId===null && !previous)) ? incoming : null;
+        return a4SessionCreation.stampSessionCreation(row,previous,proposed);
+    });
+};
+const a4KnownWindowCreationTime = (id,session) => a4SessionCreation.knownSessionCreatedAt(session) ||
+    a4SessionCreation.knownSessionCreatedAt(knownSessionMetadata.get(String(id)));
+const a4RegisterNewWindow = id => knownSessionMetadata.set(String(id),{createdAt:Date.now()});
 var historyToolPolicy = window.XingyueHistoryToolPolicy;
 var parseExplicitRememberCommand = function parseExplicitRememberCommand(text) {
   var _match$;
@@ -1256,7 +1273,7 @@ var BUBBLE_COLORS = [{
   bg: '#dcfce7',
   hover: '#bbf7d0'
 }];
-var UPDATE_VERSION = "v9.0.0-preview.2";
+var UPDATE_VERSION = "v9.0.0-preview.3";
 // ============================================
 
 // ================= IndexedDB 工具层（用于聊天记录，突破 localStorage 5MB 限制）=================
@@ -1777,7 +1794,7 @@ var syncStreamTerminalSession = /*#__PURE__*/function () {
           // 主机队列入队各自抢跑。
           _context11.next = 10;
           return idbPutSessionSafe(requestedSnapshot, {
-            syncHost: false
+            syncHost: false, allowTruncate: options.allowTruncate === true
           });
         case 10:
           _context11.next = 12;
@@ -1908,7 +1925,7 @@ var idbPutSessionSafe = /*#__PURE__*/function () {
                 console.log("[\u661F\u6708\u8231\xB7Safe] \u270F\uFE0F \u5199\u5165\u65B0title sessionId=".concat(session.id, ": title=\"").concat(incomingTitle, "\""));
               }
               // 同样保护 createdAt（避免被刷新成 Date.now()）
-              if (dbExisting) safeSession.createdAt = preserveSessionMetadata(safeSession, dbExisting).createdAt;
+              if (dbExisting) a4SessionCreation.stampSessionCreation(safeSession, dbExisting, safeSession);
               // 普通自动保存绝不允许较短的旧快照覆盖较完整的会话。
               // 用户主动编辑并截断后续消息时，调用方会明确传 allowTruncate。
               if (!options.allowTruncate && Array.isArray(dbExisting === null || dbExisting === void 0 ? void 0 : dbExisting.messages) && dbExisting.messages.length > safeSession.messages.length) {
@@ -2088,81 +2105,20 @@ var idbPutAllSessions = /*#__PURE__*/function () {
 // 一旦 localStorage 里 gemini_chat_sessions 这个 key 意外重现，下次启动就会清空 IndexedDB。
 // 新版本：先对比条数，IndexedDB 已有更多/等量数据 → 直接跳过；
 // 真要迁移也用 put（upsert）逐条合并，绝不 clear。
-var migrateSessionsFromLocalStorage = /*#__PURE__*/function () {
-  var _ref19 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee16() {
-    var old, sessions, existing, db;
-    return _regeneratorRuntime().wrap(function _callee16$(_context16) {
-      while (1) switch (_context16.prev = _context16.next) {
-        case 0:
-          old = localStorage.getItem('gemini_chat_sessions');
-          if (old) {
-            _context16.next = 3;
-            break;
-          }
-          return _context16.abrupt("return");
-        case 3:
-          _context16.prev = 3;
-          sessions = JSON.parse(old);
-          if (!(!Array.isArray(sessions) || sessions.length === 0)) {
-            _context16.next = 8;
-            break;
-          }
-          localStorage.removeItem('gemini_chat_sessions');
-          return _context16.abrupt("return");
-        case 8:
-          _context16.next = 10;
-          return idbGetAllSessions()["catch"](function () {
-            return [];
-          });
-        case 10:
-          existing = _context16.sent;
-          if (!(existing.length >= sessions.length)) {
-            _context16.next = 15;
-            break;
-          }
-          // IndexedDB 已有更多或等量数据，跳过迁移，只清 localStorage 旧标记
-          console.log('[星月舱] migrate: IndexedDB 已有数据，跳过迁移（保护层生效）');
-          localStorage.removeItem('gemini_chat_sessions');
-          return _context16.abrupt("return");
-        case 15:
-          _context16.next = 17;
-          return openDB();
-        case 17:
-          db = _context16.sent;
-          _context16.next = 20;
-          return new Promise(function (resolve, reject) {
-            var tx = db.transaction(STORE_SESSIONS, 'readwrite');
-            var store = tx.objectStore(STORE_SESSIONS);
-            sessions.forEach(function (s) {
-              return store.put(s);
-            }); // put 是 upsert，不清空
-            tx.oncomplete = function () {
-              return resolve();
-            };
-            tx.onerror = function () {
-              return reject(tx.error);
-            };
-          });
-        case 20:
-          localStorage.removeItem('gemini_chat_sessions');
-          console.log('[星月舱] migrate: 迁移了', sessions.length, '条');
-          _context16.next = 27;
-          break;
-        case 24:
-          _context16.prev = 24;
-          _context16.t0 = _context16["catch"](3);
-          console.warn('迁移旧聊天记录失败', _context16.t0);
-        case 27:
-        case "end":
-          return _context16.stop();
-      }
-    }, _callee16, null, [[3, 24]]);
-  }));
-  return function migrateSessionsFromLocalStorage() {
-    return _ref19.apply(this, arguments);
-  };
-}();
-// ==================================================================================
+var migrateSessionsFromLocalStorage = async () => {
+    const backup = window.XingyueBackup;
+    try {
+        const result = await backup.migrateLocalSessions({
+            storage: localStorage,
+            readSessions: idbGetAllSessions,
+            replace: (expected, next, options) => backup.replaceComparedIndexedSessions({
+                openDB, storeName: STORE_SESSIONS, expected, next, upsertOnly: options && options.upsertOnly
+            })
+        });
+        if (result.removed) console.log('[星月舱] 旧窗口已合并并逐条回读核对');
+    } catch (error) { console.warn('[星月舱] 旧窗口迁移未完成，保留来源以便重试', error); }
+};
+        // ==================================================================================
 
 function App() {
   var _window$xingyueDeskto, _portableWorldbook$cu, _portableWorldbook$cu2, _edit$index, _edit$text, _window$XINGYUE_MOBIL3, _window$XingyueHostSy40, _window$XingyueHostSy41, _window$XingyueHostSy43, _window$XingyueHostSy44, _config$chatBgOpacity2, _config$chatBgOpacity3, _window$XINGYUE_MOBIL5, _entriesCounts$pp, _entriesCounts$contra, _entriesCounts$about, _entriesCounts$photos, _entriesCounts$docs, _entriesCounts$worklo, _entriesCounts$memos, _entriesCounts$diary, _entriesCounts$letter, _entriesCounts$board, _entriesCounts$songs;
@@ -6524,6 +6480,11 @@ function App() {
     pendingBackup = _useState142[0],
     setPendingBackup = _useState142[1];
 
+const [a4RestoreUi, setA4RestoreUi] = useState({ healthSelections:{}, rollbackDownloaded:false, confirmRollback:false, busy:false });
+const a4RestoreLock = useRef(false);
+const a4RollbackRef = useRef(null);
+
+
   // 健康记录与日历
   var _useState143 = useState(false),
     _useState144 = _slicedToArray(_useState143, 2),
@@ -7511,7 +7472,7 @@ function App() {
                     syncSource = _ref65.syncSource,
                     localSession = _objectWithoutProperties(_ref65, _excluded2);
                   var preserved = preserveLocalImagesInHostSession(localSession, localById.get(String(localSession.id)));
-                  return preserveSessionMetadata(preserved, localById.get(String(localSession.id)));
+                  return preserveSessionMetadata(a4SessionCreation.stampSessionCreation(preserved,localSession), localById.get(String(localSession.id)));
                 });
                 if (!Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions)) {
                   _context43.next = 101;
@@ -7697,6 +7658,232 @@ function App() {
   var navigationRef = useRef(0);
   var loadedMessagesRef = useRef(null);
   var activeTurnRef = useRef(null);
+  // A5: The durable chat ledger never sees an in-progress or failed assistant reply.
+  const a5ComposerShouldSend = window.XingyueChatClient.shouldSubmitComposer;
+  const a5Composing = useRef(false);
+  const a5PreflightRef = useRef(null);
+  const a5HostForegroundEpoch = useRef(0);
+  const a5ComposerSnapshotRef = useRef(null);
+  a5ComposerSnapshotRef.current = { input, attachments };
+  const a5TurnDraftKey = 'xingyue_turn_drafts_a5_v1';
+  const [a5LiveReply, a5SetLiveReply] = useState(null);
+  const [a5TurnDrafts, a5SetTurnDrafts] = useState(() => {
+      try {
+          const stored = JSON.parse(sessionStorage.getItem(a5TurnDraftKey) || '[]');
+          return new Map(Array.isArray(stored) ? stored : []);
+      } catch (_) { return new Map(); }
+  });
+  useEffect(() => {
+      try {
+          if (a5TurnDrafts.size) sessionStorage.setItem(a5TurnDraftKey, JSON.stringify([...a5TurnDrafts]));
+          else sessionStorage.removeItem(a5TurnDraftKey);
+      } catch (_) { /* Keep this page's draft if tab storage is unavailable. */ }
+  }, [a5TurnDrafts]);
+
+  const a5ForgetTurnDraft = sessionId => {
+      const key = String(sessionId ?? '');
+      a5SetTurnDrafts(previous => {
+          if (!previous.has(key)) return previous;
+          const next = new Map(previous);
+          next.delete(key);
+          return next;
+      });
+  };
+  const a5OwnsTurn = controller => Boolean(
+      activeTurnRef.current?.controller === controller && chatAbortControllerRef.current === controller
+  );
+  const a5AssertTurn = controller => {
+      if (!a5OwnsTurn(controller) || controller.signal.aborted) {
+          throw Object.assign(new Error('本轮生成已停止'), { name: 'AbortError' });
+      }
+  };
+  const a5VisibleDraftText = value => {
+      let text = String(value || '').replace(/<think>[\s\S]*?(<\/think>|$)/gi, '').trim();
+      text = window.XingyueDiaryIntent?.stripForDisplay(text) ?? text;
+      text = window.XingyueMemoryCandidateIntent?.stripForDisplay(text) ?? text;
+      text = stripVaultReadForDisplay(stripStreamingToolTags(text));
+      // Parsing is read-only; never invoke the health/memory writers on a fragment.
+      return parseHealthTag(text).text;
+  };
+  const a5ReadCompletedReply = (data, controller, options = {}) => {
+      a5AssertTurn(controller);
+      try { return window.XingyueChatClient.readCompletedReply(data, options); }
+      catch (error) {
+          if (options.hide && error && typeof error === 'object') error.partial = '';
+          throw error;
+      }
+  };
+  const a5ReplyDidNotComplete = (error, signal) => Boolean(signal?.aborted || error?.name === 'AbortError'
+      || typeof error?.partial === 'string' || /^(A5_|UNIFIED_NETWORK|UNIFIED_EMPTY_CONTENT)/.test(String(error?.code || '')));
+  const a5MaybeNameFirstReply = (sessionId, previous, complete, route) => {
+      if (!window.XingyueTitleGenerator || !sessionId || !Array.isArray(complete)) return;
+      if (previous.some(message => message?.role === 'model')) return;
+      const reply = complete.at(-1);
+      const text = String(reply?.content || '').trim();
+      if (reply?.role !== 'model' || !text || text === '无回复') return;
+      void autoGenerateTitle(sessionId, complete, route);
+  };
+  const a5TrackStream = async (response, controller, { hide = false, guard } = {}) => {
+      const turn = activeTurnRef.current;
+      a5AssertTurn(controller);
+      if (hide && !response) return { text: '', reasoning: '' };
+      const client = window.XingyueChatClient;
+      if (/application\/(?:[a-z0-9.+-]*\+)?json/i.test(response?.headers?.get?.('content-type') || '')) {
+          const parsed = a5ReadCompletedReply(await response.json(), controller, { hide });
+          a5AssertTurn(controller);
+          if (!String(parsed.content || '').trim() && !String(parsed.reasoningContent || '').trim()) {
+              throw Object.assign(new Error('已收到回复，但没有正文'), { code: 'A5_STREAM_EMPTY' });
+          }
+          return { text: parsed.content, reasoning: parsed.reasoningContent };
+      }
+      return client.readChatSse(response?.body, {
+          signal: controller.signal,
+          onProgress: ({ text, reasoning }) => {
+              a5AssertTurn(controller);
+              touchStreamSyncGuard(guard);
+              if (hide) return;
+              turn.partial = String(a5VisibleDraftText(text) || '');
+              a5SetLiveReply({ controller, sessionId: turn.sessionId, text: turn.partial, reasoning });
+          }
+      }).catch(error => {
+          if (hide && error && typeof error === 'object') error.partial = '';
+          throw error;
+      });
+  };
+  const a5RetryStamp = history => {
+      const list = Array.isArray(history) ? history : [];
+      const lastUser = [...list].reverse().find(item => item?.role === 'user');
+      if (!lastUser) return '';
+      if (lastUser.id !== undefined && lastUser.id !== null && String(lastUser.id)) {
+          return JSON.stringify([list.filter(item => item?.role === 'user').length, String(lastUser.id)]);
+      }
+      // Legacy windows may have no message id. Fingerprint instead of retaining a second
+      // copy of the draft's original input (which can include attachments) in tab storage.
+      const content = String(lastUser.content || '');
+      let hash = 2166136261;
+      for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
+      return JSON.stringify([list.filter(item => item?.role === 'user').length, String(lastUser.timestampRaw ?? lastUser.timestamp ?? ''), content.length, hash >>> 0]);
+  };
+  const a5MarkTurnFailure = (controller, failure, retryHistory, guard) => {
+      abortStreamSyncGuard(guard);
+      if (!a5OwnsTurn(controller)) return;
+      const turn = activeTurnRef.current;
+      const stopped = controller.signal.aborted;
+      const parsedPartial = typeof failure?.partial === 'string' && failure.partial ? a5VisibleDraftText(failure.partial) : '';
+      const text = String(parsedPartial || turn.partial || '');
+      const reason = stopped ? '已停止生成' :
+          ({
+              A5_STREAM_INTERRUPTED: '连接中断，未收到完整回复',
+              A5_STREAM_ERROR: '服务报告流式回复失败',
+              A5_RESPONSE_ERROR: '服务报告请求失败',
+              A5_STREAM_INCOMPLETE: '模型提前结束，回复未完整生成',
+              A5_STREAM_FILTERED: '服务拦截了未完成的回复',
+              A5_STREAM_CANCELLED: '服务中止了未完成的回复',
+              GEMINI_CHAT_TITLE_YIELD_TIMEOUT: '主机尚未结束后台取名，消息未送入模型，可稍后重试',
+              GEMINI_CHAT_ADMISSION_TIMEOUT: '主机尚未确认请求占用，消息未送入模型，可稍后重试',
+              GEMINI_CHAT_BUSY: '主机已有聊天正在生成，没有重复送出消息',
+              A5_STREAM_EMPTY: '没有收到可显示的回复'
+          }[failure?.code] || '请求未完成');
+      const stamp = a5RetryStamp(retryHistory);
+      const key = String(turn.sessionId ?? '');
+      if (key && (text || stamp)) {
+          a5SetTurnDrafts(previous => {
+              const prior = previous.get(key);
+              const keptText = text || (stamp && prior?.stamp === stamp ? String(prior.text || '') : '');
+              return new Map(previous).set(key, { text: keptText, reason, stopped, stamp });
+          });
+      }
+      if (currentSessionIdRef.current === turn.sessionId) {
+          const message = reason + (text ? '。已保留半句草稿。' : '。未保存失败回复。');
+          setError(stopped ? null : message);
+          showToast(message);
+      }
+  };
+  const a5ResolveRoute = async ({ video = null, remember = false } = {}) => {
+      if (a5PreflightRef.current || chatAbortControllerRef.current) return null;
+      const lease = {};
+      const sourceId = currentSessionIdRef.current;
+      const nav = navigationRef.current;
+      a5PreflightRef.current = lease;
+      let status = null, useUnifiedChat = false, fallback = false, directError = '', blocked = '';
+      try {
+          const dedicatedVideo = Boolean(video?.file && isUnifiedVideoMode());
+          const requestsHost = dedicatedVideo || (!video?.file && !remember && isUnifiedTextChatMode());
+          if (requestsHost) {
+              if (desktopBridgeAvailable || localAgentStatus.state === 'online') {
+                  status = await readVideoServiceStatus({ timeoutMs: dedicatedVideo ? 1500 : 1200 });
+                  useUnifiedChat = Boolean(status?.configured && String(status?.model || '').trim());
+              }
+              if (!useUnifiedChat && dedicatedVideo) {
+                  blocked = '统一视频需要在线主机和已配置模型。视频尚未上传，可配置主机或切换“旧方式”。';
+              } else if (!useUnifiedChat) {
+                  // Keep the existing ordinary-chat fallback, but do not start it before
+                  // checking the actual direct channel's complete setup.
+                  fallback = true;
+              }
+          }
+          if (!remember && !blocked && !useUnifiedChat) {
+              directError = window.XingyueOpenAI.validateChatConfiguration(config);
+          }
+          let request = null, client = null;
+          if (!remember && !blocked && !directError) {
+              if (dedicatedVideo) {
+                  client = getUnifiedClient();
+                  if (typeof client?.chat !== 'function') blocked = '统一模型模块尚未加载，视频尚未上传。';
+              } else {
+                  request = useUnifiedChat ? getUnifiedRequest() : requestChat;
+                  if (typeof request !== 'function') blocked = '选定的聊天通道尚未加载，消息未发送。';
+              }
+          }
+          if (a5PreflightRef.current !== lease || currentSessionIdRef.current !== sourceId || navigationRef.current !== nav) return null;
+          if (directError || blocked) {
+              if (directError) { setSettingsOpen(true); setActiveTab('general'); }
+              setError(directError || blocked);
+              showToast(directError || blocked);
+              return null;
+          }
+          if (fallback) showToast('统一模型暂未就绪，本次使用已配置的普通聊天通道');
+          return { status, useUnifiedChat, request, client };
+      } catch (_) {
+          if (a5PreflightRef.current === lease && currentSessionIdRef.current === sourceId && navigationRef.current === nav) {
+              setError('无法确认聊天通道配置，消息未发送。');
+              showToast('无法确认聊天通道配置，消息未发送。');
+          }
+          return null;
+      } finally {
+          if (a5PreflightRef.current === lease) a5PreflightRef.current = null;
+      }
+  };
+
+  const a5RenderTurnDraft = () => {
+      const key = String(currentSessionId ?? '');
+      const live = a5LiveReply && a5LiveReply.sessionId === currentSessionId && a5OwnsTurn(a5LiveReply.controller) ? a5LiveReply : null;
+      if (live && (live.text || live.reasoning)) {
+          return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-white/90 p-3 text-sm text-gray-700', 'aria-label': '正在生成的临时回复' },
+              live.reasoning ? React.createElement('details', { className: 'mb-1' },
+                  React.createElement('summary', null, '思考中'),
+                  React.createElement('p', { className: 'whitespace-pre-wrap' }, live.reasoning)) : null,
+              live.text ? React.createElement('p', { className: 'max-h-44 overflow-y-auto whitespace-pre-wrap break-words' }, live.text) : null
+          );
+      }
+      const failed = a5TurnDrafts.get(key);
+      if (!failed || visibleLoading) return null;
+      const buttonStyle = 'rounded bg-white px-2 py-1 text-xs text-gray-700 disabled:opacity-40';
+      const retryable = Boolean(failed.stamp && failed.stamp === a5RetryStamp(messages));
+      return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-amber-50 p-3 text-sm', 'aria-label': '未完成的回复草稿' },
+          React.createElement('strong', null, failed.reason + (failed.text ? ' · 未保存到聊天' : '')),
+          failed.text ? React.createElement('p', { className: 'max-h-36 overflow-y-auto whitespace-pre-wrap break-words' }, failed.text) : null,
+          React.createElement('div', { className: 'mt-2 flex flex-wrap gap-2' },
+              retryable ? React.createElement('button', { type: 'button', className: buttonStyle, disabled: isLoading,
+                  onClick: () => {
+                      if (currentSessionIdRef.current === currentSessionId && failed.stamp === a5RetryStamp(messagesRef.current)) void handleRegenerate();
+                  }
+              }, '重试回复') : null,
+              failed.text ? React.createElement('button', { type: 'button', className: buttonStyle, onClick: () => copyToClipboard(failed.text) }, '复制草稿') : null,
+              React.createElement('button', { type: 'button', className: buttonStyle, onClick: () => a5ForgetTurnDraft(currentSessionId) }, '关闭草稿')
+          )
+      );
+  };
   var _useState199 = useState(null),
     _useState200 = _slicedToArray(_useState199, 2),
     generatingSessionId = _useState200[0],
@@ -7743,6 +7930,7 @@ function App() {
         });
       });
     }
+    a5SetLiveReply(previous => previous?.controller === controller ? null : previous);
     activeTurnRef.current = null;
     chatAbortControllerRef.current = null;
     setGeneratingSessionId(null);
@@ -7750,6 +7938,7 @@ function App() {
     setActiveToolCalls([]);
   };
   var discardWindowDrafts = function discardWindowDrafts(id) {
+    a5ForgetTurnDraft(id);
     for (var _i = 0, _arr = [setDrafts, setWindowEdits]; _i < _arr.length; _i++) {
       var update = _arr[_i];
       update(function (previous) {
@@ -8102,7 +8291,7 @@ function App() {
             title: titleFromMessages(messages),
             messages: messages,
             timestamp: Date.now(),
-            createdAt: Date.now()
+            createdAt: a4KnownWindowCreationTime(currentSessionId)
           };
           updatedSessions = upsertSessionList(prevSessions, newSession);
         }
@@ -8209,112 +8398,116 @@ function App() {
   };
 
   // ====== 智能标题生成函数 ======
-  var autoGenerateTitle = /*#__PURE__*/function () {
-    var _ref70 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee47(targetSessionId, currentMsgs) {
-      var payload, url, headers, baseUrl, modelName, titleTools, response, data, generatedTitle, cleanTitle, db, tx, store, getReq;
-      return _regeneratorRuntime().wrap(function _callee47$(_context47) {
-        while (1) switch (_context47.prev = _context47.next) {
-          case 0:
-            if (config.apiKey) {
-              _context47.next = 2;
-              break;
-            }
-            return _context47.abrupt("return");
-          case 2:
-            _context47.prev = 2;
-            baseUrl = config.baseUrl.replace(/\/$/, '');
-            modelName = config.model || '';
-            url = "".concat(baseUrl, "/chat/completions");
-            headers = {
-              'Authorization': "Bearer ".concat(config.apiKey),
-              'Content-Type': 'application/json'
-            };
-            titleTools = window.XingyueTitleGenerator;
-            if (titleTools) {
-              _context47.next = 10;
-              break;
-            }
-            throw new Error('窗口取名模块未加载');
-          case 10:
-            payload = {
-              model: modelName,
-              messages: titleTools.buildRequestMessages(currentMsgs, getDisplayContent),
-              temperature: 0.3,
-              max_tokens: 32
-            };
-            _context47.next = 13;
-            return requestChat({
-              url: url,
-              headers: headers,
-              payload: payload
-            });
-          case 13:
-            response = _context47.sent;
-            _context47.next = 16;
-            return response.json();
-          case 16:
-            data = _context47.sent;
-            generatedTitle = readChatMessage(data).content;
-            cleanTitle = titleTools.normalizeGeneratedTitle(generatedTitle) || titleTools.fallbackTitle(currentMsgs, getDisplayContent);
-            if (!cleanTitle) {
-              _context47.next = 36;
-              break;
-            }
-            // ★★★ 第一步：同步写入全局权威标题 Map
-            // 这一步绝对在数据库写入和 React state 更新之前
-            // 之后任何 idbPutSessionSafe 调用都会拿到这个权威标题
-            authoritativeTitles.set(targetSessionId, cleanTitle);
-            console.log("[\u661F\u6708\u8231\xB7AutoTitle] \uD83C\uDF1F \u8FB0\u8D77\u7684\u7A97\u53E3\u540D: sessionId=".concat(targetSessionId, ", title=\"").concat(cleanTitle, "\""));
-            setHistorySessions(function (prev) {
-              var updated = prev.map(function (s) {
-                return s.id === targetSessionId ? _objectSpread(_objectSpread({}, s), {}, {
-                  title: cleanTitle
-                }) : s;
-              });
-              return updated;
-            });
-            // ★ 关键修复：不要用 React state 里的 session 快照去覆盖数据库
-            // 而是先从数据库读最新的 session，只改 title 字段再写回
-            // 这样可以避免把后续聊天记录覆盖掉
-            _context47.prev = 23;
-            _context47.next = 26;
-            return openDB();
-          case 26:
-            db = _context47.sent;
-            tx = db.transaction(STORE_SESSIONS, 'readwrite');
-            store = tx.objectStore(STORE_SESSIONS);
-            getReq = store.get(targetSessionId);
-            getReq.onsuccess = function () {
-              var latest = getReq.result;
-              if (latest) {
-                latest.title = cleanTitle;
-                store.put(latest);
+  // An independent title request is reserved only once per window after its first
+  // completed reply. The origin's IndexedDB write transaction serializes claims
+  // across its pages. The tiny persistent marker is not chat/backup/sync payload.
+  const a5TitleMemory = new Map();
+  const a5TitleKey = id => 'xingyue_first_title_a5_v1:' + String(id);
+  const a5TitleMarker = id => {
+      const local = a5TitleMemory.get(String(id));
+      const saved = localStorage.getItem(a5TitleKey(id));
+      return local === 'manual' || saved === 'manual' ? 'manual' : saved || local || '';
+  };
+  const a5MarkManualTitle = id => {
+      if (id === null || id === undefined || !String(id)) return;
+      a5TitleMemory.set(String(id), 'manual');
+      try { localStorage.setItem(a5TitleKey(id), 'manual'); } catch (_) { /* Retain this page's manual override. */ }
+  };
+  const a5WithTitleRecord = async (id, fn) => {
+      const db = await openDB();
+      return new Promise((resolve, reject) => {
+          const tx = db.transaction(STORE_SESSIONS, 'readwrite');
+          const store = tx.objectStore(STORE_SESSIONS);
+          const request = store.get(id);
+          let result = null, processingError = null;
+          request.onsuccess = () => {
+              try {
+                  if (request.result) result = fn(request.result, store);
+              } catch (error) { processingError = error; }
+          };
+          request.onerror = () => reject(request.error || new Error('无法读取标题对应的窗口'));
+          tx.onerror = tx.onabort = () => reject(tx.error || new Error('标题校验未完成'));
+          tx.oncomplete = () => processingError ? reject(processingError) : resolve(result);
+      });
+  };
+
+  // Keep title traffic strictly text-only on the host, including for a first video turn.
+  const a5HostTitleMessages = messages => (Array.isArray(messages) ? messages : []).slice(0, 4).map(message => {
+      const value = Array.isArray(message?.content)
+          ? message.content.filter(part => part?.type === 'text').map(part => String(part.text || '')).join('\n')
+          : String(message?.content || '');
+      const role = ['system','user','assistant'].includes(message?.role) ? message.role : 'user';
+      return {
+          role,
+          content: value.replace(/!\[[^\]]*\]\(data:[\s\S]*?\)/ig, '[附件]')
+              .replace(/data:[^,\s]+,[A-Za-z0-9+/=_-]+/ig, '[附件]').slice(0, 3000)
+      };
+  });
+  const autoGenerateTitle = async (targetSessionId, currentMsgs, route = {}) => {
+      const id = String(targetSessionId ?? '');
+      const tools = window.XingyueTitleGenerator;
+      if (!id || !tools || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      try {
+          const editor = route.useUnifiedChat ? (route.request || getUnifiedRequest()) : requestChat;
+          if (typeof editor !== 'function') return;
+          const settings = window.XingyueOpenAI;
+          if (!route.useUnifiedChat && settings.validateChatConfiguration(config)) return;
+          const titleEpoch = a5HostForegroundEpoch.current;
+          const titleSource = tools.buildRequestMessages(currentMsgs, getDisplayContent);
+          const requestMessages = route.useUnifiedChat ? a5HostTitleMessages(titleSource) : titleSource;
+          const fallback = String(titleFromMessages(currentMsgs) || '').trim();
+          const isFallback = title => ['', '新对话', fallback].includes(String(title || '').trim());
+          const reservation = await a5WithTitleRecord(targetSessionId, latest => {
+              if (!window.XingyueHostSync?.isLocalWriter?.() || a5TitleMarker(id)
+                  || latest.archived === true || !isFallback(latest.title)
+                  || !Array.isArray(latest.messages) || !latest.messages.some(message => message?.role === 'model' && String(message.content || '').trim())) return null;
+              localStorage.setItem(a5TitleKey(id), 'attempted');
+              a5TitleMemory.set(id, 'attempted');
+              return { title: String(latest.title || '').trim() };
+          });
+          // A manual rename, deletion or writer handoff before the request wins.
+          if (!reservation || a5TitleMarker(id) !== 'attempted' || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          const model = route.useUnifiedChat ? String(route.status?.model || '') : String(config.model || '').trim();
+          const baseUrl = route.useUnifiedChat ? '' : settings.normalizeBaseUrl(config.baseUrl);
+          if (route.useUnifiedChat && a5HostForegroundEpoch.current !== titleEpoch) return;
+          const response = await editor({
+              ...(route.useUnifiedChat ? { requestKind: 'title' } : {}),
+              url: route.useUnifiedChat ? '' : baseUrl + '/chat/completions',
+              headers: route.useUnifiedChat ? {} : { Authorization: 'Bearer ' + String(config.apiKey || '').trim(), 'Content-Type': 'application/json' },
+              payload: {
+                  ...(model ? { model } : {}),
+                  messages: requestMessages, temperature: 0.3, max_tokens: 32, stream: false
               }
-            };
-            _context47.next = 36;
-            break;
-          case 33:
-            _context47.prev = 33;
-            _context47.t0 = _context47["catch"](23);
-            console.error('[星月舱] 标题更新数据库失败', _context47.t0);
-          case 36:
-            _context47.next = 41;
-            break;
-          case 38:
-            _context47.prev = 38;
-            _context47.t1 = _context47["catch"](2);
-            console.error("Auto title failed", _context47.t1);
-          case 41:
-          case "end":
-            return _context47.stop();
-        }
-      }, _callee47, null, [[2, 38], [23, 33]]);
-    }));
-    return function autoGenerateTitle(_x45, _x46) {
-      return _ref70.apply(this, arguments);
-    };
-  }();
-  // ============================
+          });
+          const parsed = window.XingyueChatClient.readCompletedReply(await response.json(), { unified: Boolean(route.useUnifiedChat) });
+          const cleanTitle = tools.normalizeGeneratedTitle(parsed.content);
+          if (!cleanTitle || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          const saved = await a5WithTitleRecord(targetSessionId, (latest, store) => {
+              const current = String(latest.title || '').trim();
+              const known = authoritativeTitles.get(targetSessionId);
+              if (!window.XingyueHostSync?.isLocalWriter?.() || a5TitleMarker(id) !== 'attempted' || latest.archived === true
+                  || current !== reservation.title || (known && !isFallback(known))) return false;
+              // Read, compare and change only the current row's title in one transaction.
+              // Never copy the messages captured when the title request started.
+              store.put({ ...latest, title: cleanTitle });
+              return true;
+          });
+          if (!saved || a5TitleMarker(id) !== 'attempted') return;
+          if (!window.XingyueHostSync?.isLocalWriter?.()) return;
+          const existing = authoritativeTitles.get(targetSessionId);
+          if (existing && !isFallback(existing)) return;
+          authoritativeTitles.set(targetSessionId, cleanTitle);
+          knownSessionMetadata.set(id, { ...knownSessionMetadata.get(id), title: cleanTitle });
+          setHistorySessions(previous => previous.map(row => {
+              if (String(row.id) !== id || row.archived === true || !isFallback(row.title) || a5TitleMemory.get(id) === 'manual') return row;
+              return { ...row, title: cleanTitle };
+          }));
+      } catch (error) {
+          // A failed or unpersistable title must never turn the completed chat into a failed turn.
+          if (route.useUnifiedChat && ['GEMINI_TITLE_YIELDED', 'GEMINI_CHAT_BUSY', 'GEMINI_CHAT_ADMISSION_TIMEOUT'].includes(error?.code)) return;
+          console.warn('[星月舱] 本次智能取名未更新，保留现有窗口名', error?.code || error?.name || 'error');
+      }
+  };
 
   var handleSaveHealthEntry = function handleSaveHealthEntry(_ref71) {
     var date = _ref71.date,
@@ -8465,7 +8658,9 @@ function App() {
             latest = target ? normalizeSession(stored || target) : {
               id: createSessionId(),
               messages: []
-            }; // A request may have completed during IndexedDB reads. Its captured object
+            };
+            if (!target) a4RegisterNewWindow(latest.id);
+            // A request may have completed during IndexedDB reads. Its captured object
             // contains the most recent snapshot even after the busy state was released.
             turn = activeTurnRef.current || inFlight;
             incoming = (turn === null || turn === void 0 ? void 0 : turn.sessionId) === latest.id && turn.snapshot ? turn.snapshot : latest.messages; // Discard late file reads started while IndexedDB was opening.
@@ -8718,7 +8913,7 @@ function App() {
             }
             throw new Error((response === null || response === void 0 || (_response$data4 = response.data) === null || _response$data4 === void 0 ? void 0 : _response$data4.error) || "\u7A97\u53E3".concat(archivePreview.action === 'archive' ? '归档' : '恢复', "\u5931\u8D25"));
           case 23:
-            localSession = normalizeSession(stripHostSessionMetadata(response.data.result.session));
+            localSession = normalizeSession(a4SessionCreation.stampSessionCreation(stripHostSessionMetadata(response.data.result.session),response.data.result.session));
             _context52.next = 26;
             return idbPutSessionSafe(localSession, {
               syncHost: false
@@ -8820,6 +9015,7 @@ function App() {
       return;
     }
     // ★ 同步写入全局权威标题 Map，防止后续兜底保存覆盖
+    a5MarkManualTitle(editingSessionId);
     authoritativeTitles.set(editingSessionId, cleanTitle);
     console.log("[\u661F\u6708\u8231\xB7SaveTitle] \u270F\uFE0F \u67D2\u67D2\u6539\u7684\u6807\u9898: sessionId=".concat(editingSessionId, ", title=\"").concat(cleanTitle, "\""));
     var updatedSessions = historySessions.map(function (s) {
@@ -9754,7 +9950,8 @@ function App() {
       memories: memoryFiles,
       longTermMemories: longTermMemories,
       sessions: historySessions,
-      healthRecords: healthRecords
+      healthRecords: healthRecords,
+      healthRecordConflicts: window.XingyueBackup.readHealthRestoreVersions(localStorage)
     });
     var validation = validateBackupData(backupData);
     if (!validation.ok) {
@@ -9783,142 +9980,233 @@ function App() {
       memories: memoryFiles,
       longTermMemories: longTermMemories,
       sessions: historySessions,
-      healthRecords: healthRecords
+      healthRecords: healthRecords,
+      healthRecordConflicts: window.XingyueBackup.readHealthRestoreVersions(localStorage)
     }, sanitizeConfigForBackup);
   };
-  var handleRestoreBackup = function handleRestoreBackup(e) {
-    var file = e.target.files[0];
-    if (!file) return;
-    var reader = new FileReader();
-    reader.onload = function (event) {
-      var validation = parseBackupText(event.target.result);
-      if (validation.ok) setPendingBackup(validation);else showToast("\u5907\u4EFD\u6821\u9A8C\u5931\u8D25\uFF1A".concat(validation.errors[0]));
-      e.target.value = '';
-    };
-    reader.readAsText(file);
-  };
-  var executeRestore = /*#__PURE__*/function () {
-    var _ref84 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee59(mode) {
-      var _window$XingyueHostSy33, _window$XingyueHostSy34, _window$XingyueHostSy35, _window$XingyueHostSy36;
-      var revalidation, data, includesSecrets, restoredConfigWithLegacy, restoredConfig, collections, serializedConfig, previousSessions, firstSession, restoredSecretCount;
-      return _regeneratorRuntime().wrap(function _callee59$(_context59) {
-        while (1) switch (_context59.prev = _context59.next) {
-          case 0:
-            if (!chatAbortControllerRef.current) {
-              _context59.next = 3;
-              break;
-            }
-            showToast('请先结束正在生成的回复再恢复记录');
-            return _context59.abrupt("return");
-          case 3:
-            if (pendingBackup) {
-              _context59.next = 5;
-              break;
-            }
-            return _context59.abrupt("return");
-          case 5:
-            revalidation = validateBackupData(pendingBackup.data);
-            if (revalidation.ok) {
-              _context59.next = 9;
-              break;
-            }
-            showToast("\u5907\u4EFD\u6821\u9A8C\u5931\u8D25\uFF1A".concat(revalidation.errors[0], "\uFF0C\u672A\u5199\u5165\u6570\u636E"));
-            return _context59.abrupt("return");
-          case 9:
-            data = revalidation.data;
-            includesSecrets = data.containsSecrets === true || countConfiguredSecrets(data.config || {}) > 0;
-            restoredConfigWithLegacy = restoreConfigFromPackage(config, data.config || {}, includesSecrets);
-            backupLegacyRoleSettings(localStorage, restoredConfigWithLegacy);
-            restoredConfig = normalizeStoredConfig(restoredConfigWithLegacy);
-            collections = createRestoreCollections(mode, {
-              sessions: historySessions,
-              memories: memoryFiles,
-              longTermMemories: longTermMemories,
-              healthRecords: healthRecords
-            }, data);
-            serializedConfig = JSON.stringify(restoredConfig);
-            if (!(includesSecrets && !secretsMatch(restoredConfig, JSON.parse(serializedConfig)))) {
-              _context59.next = 19;
-              break;
-            }
-            showToast('迁移包中的 Key 校验失败，未写入任何数据');
-            return _context59.abrupt("return");
-          case 19:
-            if (!desktopBridgeAvailable) {
-              _context59.next = 22;
-              break;
-            }
-            _context59.next = 22;
-            return (_window$XingyueHostSy33 = window.XingyueHostSync) === null || _window$XingyueHostSy33 === void 0 || (_window$XingyueHostSy34 = _window$XingyueHostSy33.beginRestore) === null || _window$XingyueHostSy34 === void 0 ? void 0 : _window$XingyueHostSy34.call(_window$XingyueHostSy33, 5000);
-          case 22:
-            _context59.next = 24;
-            return idbGetAllSessions()["catch"](function () {
-              return [];
-            });
-          case 24:
-            previousSessions = _context59.sent;
-            _context59.prev = 25;
-            if (idbSaveTimerRef.current) clearTimeout(idbSaveTimerRef.current);
-            idbSaveTimerRef.current = null;
-            pendingSaveSessionRef.current = null;
-            _context59.next = 31;
-            return idbPutAllSessions(collections.sessions);
-          case 31:
-            writeStorageBatch(localStorage, {
-              gemini_app_config: serializedConfig,
-              gemini_memories: JSON.stringify(collections.memories),
-              xingyue_long_term_memories: JSON.stringify(collections.longTermMemories),
-              gemini_health_records: JSON.stringify(collections.healthRecords)
-            }, ['gemini_chat_sessions']);
-            _context59.next = 41;
-            break;
-          case 34:
-            _context59.prev = 34;
-            _context59.t0 = _context59["catch"](25);
-            _context59.next = 38;
-            return idbPutAllSessions(previousSessions)["catch"](function (rollbackError) {
-              return console.error('恢复回滚失败', rollbackError);
-            });
-          case 38:
-            console.error('备份恢复失败', _context59.t0);
-            showToast('恢复写入失败，已尽力还原原数据');
-            return _context59.abrupt("return");
-          case 41:
-            restoreSessionGuardRef.current = createRestoreGuard(collections.sessions);
-            setConfig(restoredConfig);
-            setMemoryFiles(collections.memories);
-            setLongTermMemories(collections.longTermMemories);
-            setHealthRecords(collections.healthRecords);
-            setHistorySessions(collections.sessions);
-            if (mode === 'overwrite') {
-              authoritativeTitles.clear();
-              collections.sessions.forEach(function (session) {
-                return authoritativeTitles.set(session.id, session.title);
-              });
-              firstSession = collections.sessions[0] || null;
-              setCurrentSessionId((firstSession === null || firstSession === void 0 ? void 0 : firstSession.id) || null);
-              setMessages((firstSession === null || firstSession === void 0 ? void 0 : firstSession.messages) || []);
-            }
-            if (desktopBridgeAvailable) void ((_window$XingyueHostSy35 = window.XingyueHostSync) === null || _window$XingyueHostSy35 === void 0 || (_window$XingyueHostSy36 = _window$XingyueHostSy35.completeAuthoritativeRestore) === null || _window$XingyueHostSy36 === void 0 ? void 0 : _window$XingyueHostSy36.call(_window$XingyueHostSy35, collections.sessions, {
-              config: restoredConfig,
-              memories: collections.memories,
-              longTermMemories: collections.longTermMemories,
-              healthRecords: collections.healthRecords,
-              journalInjectCount: journalInjectCount
-            }));
-            setPendingBackup(null);
-            restoredSecretCount = includesSecrets ? countConfiguredSecrets(restoredConfig) : 0;
-            showToast("\u6863\u6848\u5DF2".concat(mode === 'merge' ? '安全合并' : '完全覆盖', "\uFF0C\u5DF2\u6062\u590D ").concat(restoredSecretCount, " \u9879 Key \u914D\u7F6E"));
-          case 52:
-          case "end":
-            return _context59.stop();
+const a4ResetRestoreUi = () => ({ healthSelections: {}, rollbackDownloaded: false, confirmRollback: false, busy: false });
+const a4CaptureCollections = () => {
+    const legacyKey = window.XingyueAppSettings && window.XingyueAppSettings.LEGACY_ROLE_BACKUP_KEY;
+    return window.XingyueBackup.captureRestoreStorage(localStorage,legacyKey ? [legacyKey] : []);
+};
+const a4CurrentCollections = (sessions = historySessions, snapshot = a4CaptureCollections()) => {
+    const fromStorage = (key,fallback,wantsArray) => {
+        if(snapshot[key]===null||snapshot[key]===undefined)return fallback;
+        const value=JSON.parse(snapshot[key]);
+        if (wantsArray ? !Array.isArray(value) : (!value || typeof value!=='object' || Array.isArray(value))) {
+            throw new Error('本机集合不能安全读回，请先检查记录');
         }
-      }, _callee59, null, [[25, 34]]);
-    }));
-    return function executeRestore(_x53) {
-      return _ref84.apply(this, arguments);
+        return value;
     };
-  }();
+    return {
+        sessions,
+        config:fromStorage('gemini_app_config',config,false),
+        memories:fromStorage('gemini_memories',memoryFiles,true),
+        longTermMemories:fromStorage('xingyue_long_term_memories',longTermMemories,true),
+        healthRecords:fromStorage('gemini_health_records',healthRecords,false),
+        healthRecordConflicts:window.XingyueBackup.readHealthRestoreVersions({getItem:key=>snapshot[key]??null})
+    };
+};
+const a4BackupFingerprint = current => JSON.stringify({
+    memories:current.memories, longTermMemories:current.longTermMemories,
+    healthRecords:current.healthRecords, healthRecordConflicts:current.healthRecordConflicts, config:current.config
+});
+const handleRestoreBackup = (event) => {
+    const element = event.target, file = element.files[0];
+    if (!file || a4RestoreLock.current) return;
+    const reader = new FileReader();
+    reader.onload = (read) => {
+        try {
+            const validation = parseBackupText(read.target.result);
+            if (!validation.ok) { showToast('备份校验失败：' + validation.errors[0]); return; }
+            const current = a4CurrentCollections();
+            validation.a4Impact = window.XingyueBackup.getRestoreImpact(current, validation.data);
+            validation.a4HealthChoices = window.XingyueBackup.getRestorableHealthChoices(current, validation.data);
+            validation.a4HealthActive=current.healthRecords;
+            a4RollbackRef.current = null;
+            setA4RestoreUi(a4ResetRestoreUi());
+            setPendingBackup(validation);
+        } catch (error) { showToast('无法安全预览档案：' + error.message); }
+        finally { element.value = ''; }
+    };
+    reader.onerror = () => { element.value = ''; showToast('未能读取档案，未改动本机记录'); };
+    reader.readAsText(file);
+};
+const a4DownloadRollback = async () => {
+    if (a4RestoreLock.current || !pendingBackup || !pendingBackup.canOverwrite) return;
+    try {
+        if (chatAbortControllerRef.current || pendingSaveSessionRef.current) throw new Error('当前有消息尚未保存，等保存后再下载回退包');
+        const snapshot=a4CaptureCollections();
+        const current = a4CurrentCollections(await idbGetAllSessions(),snapshot);
+        window.XingyueBackup.assertRestoreStorageSnapshot(localStorage,snapshot);
+        const next = createAutomaticBackupPackage({ ...current, version: UPDATE_VERSION }, sanitizeConfigForBackup);
+        const validation = validateBackupData(next);
+        if (!validation.ok || !validation.canOverwrite) throw new Error('当前数据没有生成可用的全量回退包');
+        const url = URL.createObjectURL(new Blob([JSON.stringify(next,null,2)],{type:'application/json'}));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = 'xingyue-before-restore-' + toLocalDateKey(new Date()) + '.json';
+        document.body.appendChild(link);
+        try { link.click(); } finally { link.remove(); setTimeout(() => URL.revokeObjectURL(url),1000); }
+        a4RollbackRef.current = { sessions:current.sessions, fingerprint:a4BackupFingerprint(current) };
+        setA4RestoreUi(previous => ({ ...previous, rollbackDownloaded:true, confirmRollback:false }));
+    } catch (error) { showToast('回退包未生成：' + error.message); }
+};
+const executeRestore = async (mode) => {
+    if (!pendingBackup || a4RestoreLock.current) return;
+    if (chatAbortControllerRef.current || pendingSaveSessionRef.current) { showToast('请等当前回复和本机保存结束再恢复'); return; }
+    const backup = window.XingyueBackup;
+    const own = (obj,key) => Object.prototype.hasOwnProperty.call(obj,key);
+    const host = desktopBridgeAvailable ? window.XingyueHostSync : null;
+    a4RestoreLock.current = true;
+    setA4RestoreUi(previous => ({ ...previous, busy:true }));
+    try {
+        // Capture persisted values before any async gap; never build a restore from a stale React tab.
+        const expectedStorage=a4CaptureCollections();
+        const validation = validateBackupData(pendingBackup.data);
+        if (!validation.ok) throw new Error(validation.errors[0]);
+        if (mode === 'overwrite' && (!validation.canOverwrite || !a4RestoreUi.confirmRollback || !a4RollbackRef.current)) {
+            throw new Error('只有完整档案可覆盖，且必须先下载并确认回退包');
+        }
+        if (host && ((await host.hasLocalChanges?.()) || (host.getConflicts?.() || []).length)) {
+            throw new Error('还有待同步的记录或分叉，先处理它们再导入；队列未清空');
+        }
+        const previous = await idbGetAllSessions(); // Fail closed: a failed read is not an empty source.
+        backup.assertRestoreStorageSnapshot(localStorage,expectedStorage);
+        const current = a4CurrentCollections(previous,expectedStorage);
+        if (mode === 'overwrite' && (!backup.sameSessionSet(a4RollbackRef.current.sessions, previous) ||
+            a4RollbackRef.current.fingerprint !== a4BackupFingerprint(current))) {
+            a4RollbackRef.current = null;
+            setA4RestoreUi(a4ResetRestoreUi());
+            throw new Error('下载回退包后本机数据已有改动，请重新下载核对');
+        }
+
+        const data = validation.data;
+        const includesSecrets = data.containsSecrets === true || countConfiguredSecrets(data.config || {}) > 0;
+        const entries = {};
+        let restoredConfig = current.config;
+        if (own(data,'config')) {
+            restoredConfig = restoreConfigFromPackage(current.config,data.config,includesSecrets);
+            // The legacy-key copy is captured as part of the same rollback-protected batch.
+            backupLegacyRoleSettings({
+                getItem:key => own(entries,key) ? entries[key] : localStorage.getItem(key),
+                setItem:(key,value) => { entries[key]=value; }
+            },restoredConfig);
+            restoredConfig = normalizeStoredConfig(restoredConfig);
+            const serialized = JSON.stringify(restoredConfig);
+            if (includesSecrets && !secretsMatch(restoredConfig, JSON.parse(serialized))) throw new Error('当前档案的 Key 还原校验未通过');
+            entries.gemini_app_config = serialized;
+        }
+        const collections = backup.createRestoreCollections(mode,current,data,{healthSelections:a4RestoreUi.healthSelections});
+        const nextSessions = own(data,'sessions') ? collections.sessions : previous;
+        const healthIncluded = own(data,'healthRecords') || own(data,'healthRecordConflicts');
+        if (own(data,'memories')) entries.gemini_memories = JSON.stringify(collections.memories);
+        if (own(data,'longTermMemories')) entries.xingyue_long_term_memories = JSON.stringify(collections.longTermMemories);
+        if (healthIncluded) {
+            entries.gemini_health_records = JSON.stringify(collections.healthRecords);
+            entries[backup.HEALTH_RESTORE_KEY] = JSON.stringify(collections.healthRecordConflicts);
+        }
+
+        await backup.commitLocalRestore({
+            storage:localStorage, entries, expectedStorage, previousSessions:previous, nextSessions, readSessions:idbGetAllSessions,
+            replace:(expected,next,options)=>backup.replaceComparedIndexedSessions({
+                openDB,storeName:STORE_SESSIONS,expected,next,upsertOnly:options && options.upsertOnly
+            })
+        });
+
+        // Nothing touches active state or sync until the local transaction has committed and read back.
+        const changedSessions = backup.newOrChangedSessions(previous,nextSessions);
+        if (own(data,'sessions')) {
+            restoreSessionGuardRef.current = createRestoreGuard(nextSessions);
+            setHistorySessions(nextSessions);
+            if (mode === 'overwrite') {
+                authoritativeTitles.clear();
+                nextSessions.forEach(row => authoritativeTitles.set(row.id,row.title));
+                const first = nextSessions[0] || null;
+                setCurrentSessionId(first?.id || null);
+                setMessages(first?.messages || []);
+            } else {
+                const active = changedSessions.find(row=>row.id===currentSessionIdRef.current);
+                if (active) setMessages(active.messages);
+            }
+        }
+        // Refresh stale state from the same persisted baseline even when that field was absent in a partial package.
+        const differs=(a,b)=>JSON.stringify(a)!==JSON.stringify(b);
+        if (own(data,'config') || differs(config,current.config)) setConfig(restoredConfig);
+        if (own(data,'memories') || differs(memoryFiles,current.memories)) setMemoryFiles(own(data,'memories')?collections.memories:current.memories);
+        if (own(data,'longTermMemories') || differs(longTermMemories,current.longTermMemories)) setLongTermMemories(own(data,'longTermMemories')?collections.longTermMemories:current.longTermMemories);
+        if (healthIncluded || differs(healthRecords,current.healthRecords)) setHealthRecords(healthIncluded?collections.healthRecords:current.healthRecords);
+        setPendingBackup(null);
+        a4RollbackRef.current = null;
+        setA4RestoreUi(a4ResetRestoreUi());
+        const hostCollections = (own(data,'config') || own(data,'memories') || own(data,'longTermMemories') || healthIncluded)
+            ? { config:restoredConfig, memories:collections.memories, longTermMemories:collections.longTermMemories, healthRecords:collections.healthRecords, journalInjectCount }
+            : null;
+        // Do not use beginRestore(): it discards queued work and existing conflict records.
+        // The ordinary optimistic sync protocol handles changed/new sessions; no host deletion is sent.
+        if (host?.completeAuthoritativeRestore && (changedSessions.length || hostCollections)) {
+            void Promise.resolve().then(()=>host.completeAuthoritativeRestore(changedSessions,hostCollections)).catch(()=>{
+                showToast('本机已恢复；主机同步未确认，请先核对队列');
+            });
+        }
+        const savedVersionCount = healthIncluded ? Object.keys(collections.healthRecordConflicts).length : 0;
+        showToast((mode === 'overwrite' ? '本机档案已覆盖并回读核对' : '本机档案已安全合并并回读核对') +
+            (savedVersionCount ? '；已保留 ' + savedVersionCount + ' 天的不同记录' : ''));
+    } catch (error) {
+        showToast(error.a4RollbackIncomplete
+            ? '恢复中断且回退未能核实，请保留旧包并暂停进一步写入'
+            : '恢复未完成：' + error.message);
+    } finally {
+        a4RestoreLock.current=false;
+        setA4RestoreUi(previous => ({...previous,busy:false}));
+    }
+};
+const renderA4RestorePanel = () => {
+    const h = React.createElement;
+    const impact = pendingBackup.a4Impact;
+    const stats = {sessions:'窗口',messages:'消息',memories:'记忆文件',longTermMemories:'长期记忆',healthRecords:'健康记录日'};
+    const preview = Object.entries(stats).map(([key,label]) => h('li',{key},
+        label + '：当前 ' + impact.before[key] + '，合并 ' + impact.merge[key] +
+        (impact.overwrite ? '，覆盖 ' + impact.overwrite[key] : '')));
+    const choices = Object.entries(pendingBackup.a4HealthChoices).map(([date,values])=>h('label',{key:date,className:'block whitespace-pre-wrap'},
+        date + ' 的显示版本（其他版本也保留）',
+        h('select',{className:'block w-full border rounded p-1 mb-2',disabled:a4RestoreUi.busy,
+            value:a4RestoreUi.healthSelections[date] || (pendingBackup.a4HealthActive || healthRecords)[date] || (pendingBackup.data.healthRecords || {})[date] || '',
+            onChange:event=>{
+                const value=event.target.value;
+                setA4RestoreUi(previous=>({...previous,healthSelections:{...previous.healthSelections,[date]:value}}));
+            }}, h('option',{value:'',disabled:true},'仅保留，不选作当前值'), values.map((value,index)=>h('option',{key:index,value},value)))));
+    const button = 'p-2 rounded border text-left disabled:opacity-50';
+    return h('div',{className:'flex flex-col gap-3', 'aria-busy':a4RestoreUi.busy},
+        h('ul',{className:'text-xs p-2 border rounded bg-gray-50'},preview),
+        choices.length ? h('div',{className:'p-2 border rounded bg-amber-50 text-xs'},choices) : null,
+        h('button',{type:'button',disabled:a4RestoreUi.busy,className:button+' bg-blue-50',onClick:()=>executeRestore('merge')},
+            '智能合并（推荐）：保留不同分支和未包含的记录'),
+        pendingBackup.canOverwrite
+            ? h('div',{className:'flex flex-col gap-2 p-2 border rounded bg-red-50'},
+                h('p',{className:'text-xs'},'完全覆盖仅作用于本机。先下载不含 Key 的回退包，并确认已经保存。回退包不能恢复被替换的 Key。'),
+                h('button',{type:'button',disabled:a4RestoreUi.busy,className:button,onClick:a4DownloadRollback},'先下载本机回退包'),
+                h('label',{className:'text-xs'},h('input',{type:'checkbox',disabled:!a4RestoreUi.rollbackDownloaded||a4RestoreUi.busy,
+                    checked:a4RestoreUi.confirmRollback,onChange:event=>{
+                        const checked=event.target.checked;
+                        setA4RestoreUi(previous=>({...previous,confirmRollback:checked}));
+                    }}),' 我确认已保存回退包'),
+                h('button',{type:'button',disabled:!a4RestoreUi.confirmRollback||a4RestoreUi.busy,className:button,onClick:()=>executeRestore('overwrite')},
+                    '完全覆盖本机记录'))
+            : h('p',{className:'text-xs text-gray-600'},'部分档案：完全覆盖不可用。'));
+};
+const renderA4SavedHealthVersions = () => {
+    const h = React.createElement;
+    let versions;
+    try { versions = window.XingyueBackup.readHealthRestoreVersions(localStorage); }
+    catch (_) { return h('p',{className:'text-xs'},'保留版本暂不可读，原记录未改动。'); }
+    const days = Object.entries(versions).sort((a,b)=>b[0].localeCompare(a[0]));
+    if (!days.length) return null;
+    return h('details',{className:'mt-2 p-2 border rounded text-xs'},
+        h('summary',null,'查看导入保留的同日记录'),
+        days.map(([date,values])=>h('div',{key:date,className:'mt-2 whitespace-pre-wrap'},h('strong',null,date),
+            h('ul',null,values.map((value,index)=>h('li',{key:index},value))))));
+};
   var formatSummaryTimestamp = function formatSummaryTimestamp(message) {
     var parts = shanghaiParts(messageTimestampMs(message));
     return parts ? "".concat(parts.dateKey, " ").concat(parts.timeLabel, " Asia/Shanghai") : '时间未知';
@@ -12242,7 +12530,7 @@ function App() {
                       });
                     case 16:
                       response = _context76.sent;
-                      _context76.t0 = readChatMessage;
+                      _context76.t0 = window.XingyueChatClient.readCompletedReply;
                       _context76.next = 20;
                       return response.json();
                     case 20:
@@ -12253,7 +12541,7 @@ function App() {
                     case 24:
                       _context76.prev = 24;
                       _context76.t2 = _context76["catch"](13);
-                      if (historyTurn.active()) {
+                      if (historyTurn.active() && !a5ReplyDidNotComplete(_context76.t2, signal)) {
                         _context76.next = 28;
                         break;
                       }
@@ -12805,7 +13093,7 @@ function App() {
               title: (existing === null || existing === void 0 ? void 0 : existing.title) || titleFromMessages(updatedMessages),
               messages: updatedMessages,
               timestamp: Date.now(),
-              createdAt: (existing === null || existing === void 0 ? void 0 : existing.createdAt) || Date.now()
+              createdAt: a4KnownWindowCreationTime(currentSessionId,existing)
             };
             _context80.prev = 12;
             _context80.next = 15;
@@ -12840,2599 +13128,1004 @@ function App() {
       return _ref104.apply(this, arguments);
     };
   }();
-  var submitEditedMessage = /*#__PURE__*/function () {
-    var _ref105 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee77(index) {
-      var _messages$index, _messages$index2;
-      var isFirstMessage, videoPreservedContent, editedContent, editResult, newHistoryForAPI, streamSessionId, editedUnifiedStatus, requestController, useUnifiedEdited, streamSnapshot, existing, requestChatForTurn, turnStreamOutput, streamSyncGuard, _yield$generatePayloa, url, headers, payload, response, data, parsedMessage, aiText, reasoningText, thinkMatch, finalMsgs, completedSession, reader, decoder, _aiText, _reasoningText, holdStreamingDraft, streamingPlaceholder, buffer, finalContentToTitle, _yield$reader$read, done, value, tail, searchResult, cleanedAiText2, fd, tm, finalModel, _finalMsgs, lines, _iterator12, _step12, line, delta, _window$XingyueDiaryI2, _window$XingyueDiaryI3, _window$XingyueMemory9, _window$XingyueMemory10, displayReasoning, displayContent, _thinkMatch, newMsgs, lastMsg, _activeTurnRef$curren7, _streamSyncGuard2, _streamSyncGuard, failedMessages, _streamSyncGuard3;
-      return _regeneratorRuntime().wrap(function _callee77$(_context81) {
-        while (1) switch (_context81.prev = _context81.next) {
-          case 0:
-            if (canCommitEdit(index)) {
-              _context81.next = 2;
-              break;
-            }
-            return _context81.abrupt("return");
-          case 2:
-            if (editingMessageContent.trim()) {
-              _context81.next = 5;
-              break;
-            }
-            updateEdit(null);
-            return _context81.abrupt("return");
-          case 5:
-            isFirstMessage = index === 0;
-            videoPreservedContent = preserveVideoEvidence((_messages$index = messages[index]) === null || _messages$index === void 0 ? void 0 : _messages$index.content, editingMessageContent);
-            editedContent = preserveTextAttachment((_messages$index2 = messages[index]) === null || _messages$index2 === void 0 ? void 0 : _messages$index2.content, videoPreservedContent);
-            editResult = prepareUserMessageEdit(messages, index, editedContent, getTimestamp());
-            newHistoryForAPI = editResult.messages;
-            streamSessionId = currentSessionId;
-            if (!(isUnifiedTextChatMode() && (desktopBridgeAvailable || localAgentStatus.state === 'online'))) {
-              _context81.next = 17;
-              break;
-            }
-            _context81.next = 14;
-            return readVideoServiceStatus({
-              timeoutMs: 1200
-            });
-          case 14:
-            _context81.t0 = _context81.sent;
-            _context81.next = 18;
-            break;
-          case 17:
-            _context81.t0 = null;
-          case 18:
-            editedUnifiedStatus = _context81.t0;
-            if (canCommitEdit(index)) {
-              _context81.next = 21;
-              break;
-            }
-            return _context81.abrupt("return");
-          case 21:
-            requestController = new AbortController();
-            beginWindowTurn(streamSessionId, requestController);
-            updateEdit(null);
-            useUnifiedEdited = Boolean((editedUnifiedStatus === null || editedUnifiedStatus === void 0 ? void 0 : editedUnifiedStatus.configured) && String((editedUnifiedStatus === null || editedUnifiedStatus === void 0 ? void 0 : editedUnifiedStatus.model) || '').trim());
-            streamSnapshot = newHistoryForAPI;
-            displayTurn(requestController, newHistoryForAPI);
-            existing = historySessionsRef.current.find(function (session) {
-              return session.id === currentSessionId;
-            });
-            if (!currentSessionId) {
-              _context81.next = 31;
-              break;
-            }
-            _context81.next = 31;
-            return idbPutSessionSafe({
-              id: currentSessionId,
-              title: (existing === null || existing === void 0 ? void 0 : existing.title) || titleFromMessages(newHistoryForAPI),
-              messages: newHistoryForAPI,
-              timestamp: Date.now(),
-              createdAt: (existing === null || existing === void 0 ? void 0 : existing.createdAt) || Date.now()
-            }, {
-              allowTruncate: true
-            })["catch"](function () {
-              requestController.abort();
-              showToast('原窗口修改未写入本机，已停止重新发送');
-            });
-          case 31:
-            if (!requestController.signal.aborted) {
-              _context81.next = 34;
-              break;
-            }
-            finishWindowTurn(requestController);
-            return _context81.abrupt("return");
-          case 34:
-            requestChatForTurn = useUnifiedEdited ? getUnifiedRequest() : requestChat;
-            turnStreamOutput = useUnifiedEdited ? false : config.streamOutput;
-            streamSyncGuard = null;
-            _context81.prev = 37;
-            _context81.next = 40;
-            return generatePayload(newHistoryForAPI, false);
-          case 40:
-            _yield$generatePayloa = _context81.sent;
-            url = _yield$generatePayloa.url;
-            headers = _yield$generatePayloa.headers;
-            payload = _yield$generatePayloa.payload;
-            if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
-            _context81.next = 47;
-            return requestChatForTurn({
-              url: url,
-              headers: headers,
-              payload: payload,
-              signal: requestController.signal
-            });
-          case 47:
-            response = _context81.sent;
-            if (turnStreamOutput) {
-              _context81.next = 72;
-              break;
-            }
-            _context81.next = 51;
-            return response.json();
-          case 51:
-            data = _context81.sent;
-            parsedMessage = readChatMessage(data);
-            aiText = parsedMessage.content;
-            reasoningText = parsedMessage.reasoningContent;
-            thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
-            if (thinkMatch) {
-              reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : '');
-              aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            if (!aiText && !reasoningText) aiText = "无回复";
-            _context81.next = 60;
-            return finalizeAssistantText(aiText, {
-              sessionId: currentSessionId,
-              messageCount: newHistoryForAPI.length + 1,
-              request: {
-                payload: payload,
-                url: url,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 60:
-            aiText = _context81.sent;
-            finalMsgs = [].concat(_toConsumableArray(newHistoryForAPI), [{
-              role: 'model',
-              content: aiText,
-              reasoningContent: reasoningText,
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: config.model,
-              variants: [{
-                content: aiText,
-                reasoningContent: reasoningText,
-                modelName: config.model,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }]);
-            streamSnapshot = finalMsgs;
-            displayTurn(requestController, finalMsgs);
-            completedSession = {
-              id: streamSessionId,
-              title: '新对话',
-              messages: finalMsgs,
-              timestamp: Date.now()
-            };
-            _context81.next = 67;
-            return idbPutSessionSafe(completedSession);
-          case 67:
-            _context81.next = 69;
-            return resyncAfterRecoveredSessionSave(completedSession);
-          case 69:
-            if (isFirstMessage) autoGenerateTitle(streamSessionId, [].concat(_toConsumableArray(newHistoryForAPI), [{
-              role: 'model',
-              content: aiText
-            }]));
-            _context81.next = 123;
-            break;
-          case 72:
-            reader = response.body.getReader();
-            decoder = new TextDecoder("utf-8");
-            _aiText = "";
-            _reasoningText = "";
-            holdStreamingDraft = streamingToolFirstRequired(payload.messages);
-            streamingPlaceholder = {
-              role: 'model',
-              content: '',
-              reasoningContent: '',
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: config.model,
-              variants: [{
-                content: '',
-                reasoningContent: '',
-                modelName: config.model,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            };
-            streamSnapshot = [].concat(_toConsumableArray(newHistoryForAPI), [streamingPlaceholder]);
-            displayTurn(requestController, streamSnapshot);
-            buffer = "";
-            finalContentToTitle = "";
-          case 82:
-            if (!true) {
-              _context81.next = 123;
-              break;
-            }
-            _context81.next = 85;
-            return reader.read();
-          case 85:
-            _yield$reader$read = _context81.sent;
-            done = _yield$reader$read.done;
-            value = _yield$reader$read.value;
-            if (!done) {
-              _context81.next = 116;
-              break;
-            }
-            tail = consumeBufferedStreamTail(buffer, _aiText, _reasoningText);
-            _aiText = tail.text;
-            _reasoningText = tail.reasoning;
-            buffer = '';
-            _context81.next = 95;
-            return resolveStreamingToolRequests({
-              initialText: _aiText,
-              initialReasoning: _reasoningText,
-              basePayload: payload,
-              url: url,
-              headers: headers,
-              signal: requestController.signal
-            });
-          case 95:
-            searchResult = _context81.sent;
-            _aiText = searchResult.text;
-            _reasoningText = searchResult.reasoning;
-            _context81.next = 100;
-            return finalizeAssistantText(_aiText, {
-              sessionId: currentSessionId,
-              messageCount: newHistoryForAPI.length + 1,
-              request: {
-                payload: payload,
-                url: url,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 100:
-            cleanedAiText2 = _context81.sent;
-            fd = cleanedAiText2;
-            tm = fd.match(/<think>([\s\S]*?)<\/think>/);
-            if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            finalModel = commitStreamedMessageVariant({
-              role: 'model',
-              content: '',
-              reasoningContent: '',
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: config.model,
-              variants: [{
-                content: '',
-                reasoningContent: '',
-                modelName: config.model,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }, 0, fd, _reasoningText, getTimestamp());
-            finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
-            finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(function (item) {
-              return item.label;
-            }).join('\n') : undefined;
-            _finalMsgs = [].concat(_toConsumableArray(newHistoryForAPI), [finalModel]);
-            streamSnapshot = _finalMsgs;
-            displayTurn(requestController, _finalMsgs);
-            cancelPendingTurnSave(requestController);
-            _context81.next = 113;
-            return syncCompletedStreamSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: _finalMsgs,
-              timestamp: Date.now()
-            }, streamSyncGuard);
-          case 113:
-            finalContentToTitle = fd;
-            if (isFirstMessage) autoGenerateTitle(streamSessionId, [].concat(_toConsumableArray(newHistoryForAPI), [{
-              role: 'model',
-              content: finalContentToTitle
-            }]));
-            return _context81.abrupt("break", 123);
-          case 116:
-            buffer += decoder.decode(value, {
-              stream: true
-            });
-            lines = buffer.split('\n');
-            buffer = lines.pop();
-            _iterator12 = _createForOfIteratorHelper(lines);
-            try {
-              for (_iterator12.s(); !(_step12 = _iterator12.n()).done;) {
-                line = _step12.value;
-                line = line.trim();
-                delta = readStreamLine(line);
-                if (delta) {
-                  touchStreamSyncGuard(streamSyncGuard);
-                  try {
-                    _reasoningText += delta.reasoningContent;
-                    _aiText += delta.content;
-                    displayReasoning = _reasoningText;
-                    displayContent = _aiText;
-                    _thinkMatch = _aiText.match(/<think>([\s\S]*?)(<\/think>|$)/);
-                    if (_thinkMatch) {
-                      displayReasoning = (_reasoningText ? _reasoningText + '\n' : '') + _thinkMatch[1].trim();
-                      displayContent = _aiText.replace(/<think>[\s\S]*?(<\/think>|$)/, '').trim();
-                    }
-                    displayContent = (_window$XingyueDiaryI2 = (_window$XingyueDiaryI3 = window.XingyueDiaryIntent) === null || _window$XingyueDiaryI3 === void 0 ? void 0 : _window$XingyueDiaryI3.stripForDisplay(displayContent)) !== null && _window$XingyueDiaryI2 !== void 0 ? _window$XingyueDiaryI2 : displayContent;
-                    displayContent = (_window$XingyueMemory9 = (_window$XingyueMemory10 = window.XingyueMemoryCandidateIntent) === null || _window$XingyueMemory10 === void 0 ? void 0 : _window$XingyueMemory10.stripForDisplay(displayContent)) !== null && _window$XingyueMemory9 !== void 0 ? _window$XingyueMemory9 : displayContent;
-                    displayContent = stripVaultReadForDisplay(displayContent);
-                    displayContent = processHealthTag(displayContent);
-                    finalContentToTitle = displayContent;
-                    newMsgs = _toConsumableArray(streamSnapshot);
-                    lastMsg = newMsgs[newMsgs.length - 1];
-                    lastMsg.content = displayContent;
-                    lastMsg.reasoningContent = displayReasoning;
-                    lastMsg.variants[0].content = displayContent;
-                    lastMsg.variants[0].reasoningContent = displayReasoning;
-                    if (!holdStreamingDraft) displayTurn(requestController, streamSnapshot = newMsgs);
-                  } catch (e) {}
-                }
-              }
-            } catch (err) {
-              _iterator12.e(err);
-            } finally {
-              _iterator12.f();
-            }
-            _context81.next = 82;
-            break;
-          case 123:
-            _context81.next = 145;
-            break;
-          case 125:
-            _context81.prev = 125;
-            _context81.t1 = _context81["catch"](37);
-            if (!isAbortError(_context81.t1)) {
-              _context81.next = 133;
-              break;
-            }
-            if (!(((_streamSyncGuard = streamSyncGuard) === null || _streamSyncGuard === void 0 ? void 0 : _streamSyncGuard.state) === 'streaming')) {
-              _context81.next = 131;
-              break;
-            }
-            _context81.next = 131;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: streamSnapshot || newHistoryForAPI,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'stopped'
-            });
-          case 131:
-            showToast('已停止重新回复，已保留当前内容');
-            return _context81.abrupt("return");
-          case 133:
-            failedMessages = [].concat(_toConsumableArray(streamSnapshot || newHistoryForAPI), [{
-              role: 'model',
-              content: "\u9519\u8BEF: ".concat(_context81.t1.message),
-              timestamp: getTimestamp(),
-              modelName: config.model,
-              variants: [{
-                content: "\u9519\u8BEF: ".concat(_context81.t1.message),
-                reasoningContent: '',
-                modelName: config.model,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }]);
-            streamSnapshot = failedMessages;
-            if (((_activeTurnRef$curren7 = activeTurnRef.current) === null || _activeTurnRef$curren7 === void 0 ? void 0 : _activeTurnRef$curren7.sessionId) === currentSessionIdRef.current) setError(_context81.t1.message);
-            displayTurn(requestController, failedMessages);
-            if (!(((_streamSyncGuard2 = streamSyncGuard) === null || _streamSyncGuard2 === void 0 ? void 0 : _streamSyncGuard2.state) === 'streaming')) {
-              _context81.next = 142;
-              break;
-            }
-            _context81.next = 140;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            });
-          case 140:
-            _context81.next = 145;
-            break;
-          case 142:
-            if (streamSyncGuard) {
-              _context81.next = 145;
-              break;
-            }
-            _context81.next = 145;
-            return idbPutSessionSafe({
-              id: streamSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            });
-          case 145:
-            _context81.prev = 145;
-            if (!(((_streamSyncGuard3 = streamSyncGuard) === null || _streamSyncGuard3 === void 0 ? void 0 : _streamSyncGuard3.state) === 'streaming')) {
-              _context81.next = 149;
-              break;
-            }
-            _context81.next = 149;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: streamSnapshot || newHistoryForAPI,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            })["catch"](function () {
-              return abortStreamSyncGuard(streamSyncGuard);
-            });
-          case 149:
-            finishWindowTurn(requestController);
-            return _context81.finish(145);
-          case 151:
-          case "end":
-            return _context81.stop();
-        }
-      }, _callee77, null, [[37, 125, 145, 151]]);
-    }));
-    return function submitEditedMessage(_x69) {
-      return _ref105.apply(this, arguments);
-    };
-  }();
-  var handleRegenerate = /*#__PURE__*/function () {
-    var _ref106 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee78() {
-      var _regeneratedUser$vide, _existingModelMsg;
-      var newMessages, existingModelMsg, regeneratedUser, regeneratedUnifiedStatus, useUnifiedRegenerate, isFirstMessage, streamSessionId, requestController, requestChatForTurn, turnStreamOutput, streamSyncGuard, variants, _existingModelMsg$cur, oldIndex, generationTime, generationStamp, newVariantIndex, updatedModelMsg, streamingStartMessages, streamSnapshot, _yield$generatePayloa2, url, headers, payload, response, data, parsedMessage, aiText, reasoningText, thinkMatch, finalMsgs, completedSession, reader, decoder, _aiText2, _reasoningText2, buffer, holdStreamingDraft, finalContentToTitle, _yield$reader$read2, done, value, tail, searchResult, cleanedAiText3, fd, tm, finalModel, _finalMsgs2, lines, _iterator13, _step13, line, delta, _window$XingyueDiaryI4, _window$XingyueDiaryI5, _window$XingyueMemory11, _window$XingyueMemory12, displayReasoning, displayContent, _thinkMatch2, msgs, last, _activeTurnRef$curren8, _streamSyncGuard5, _streamSyncGuard4, failedContent, failedMessages, _streamSyncGuard6;
-      return _regeneratorRuntime().wrap(function _callee78$(_context82) {
-        while (1) switch (_context82.prev = _context82.next) {
-          case 0:
-            if (!(isLoading || chatAbortControllerRef.current || editingMessageIndex !== null || messages.length === 0)) {
-              _context82.next = 2;
-              break;
-            }
-            return _context82.abrupt("return");
-          case 2:
-            newMessages = _toConsumableArray(messages);
-            existingModelMsg = null;
-            if (newMessages[newMessages.length - 1].role === 'model') {
-              existingModelMsg = newMessages.pop();
-            }
-            if (!(newMessages.length === 0)) {
-              _context82.next = 7;
-              break;
-            }
-            return _context82.abrupt("return");
-          case 7:
-            regeneratedUser = _toConsumableArray(newMessages).reverse().find(function (message) {
-              return (message === null || message === void 0 ? void 0 : message.role) === 'user';
-            });
-            if (!((regeneratedUser === null || regeneratedUser === void 0 || (_regeneratedUser$vide = regeneratedUser.video) === null || _regeneratedUser$vide === void 0 ? void 0 : _regeneratedUser$vide.transport) === 'unified')) {
-              _context82.next = 11;
-              break;
-            }
-            showToast('原视频不会随重新生成自动重传；请重新选择原片后再发送。');
-            return _context82.abrupt("return");
-          case 11:
-            if (!(isUnifiedTextChatMode() && (desktopBridgeAvailable || localAgentStatus.state === 'online'))) {
-              _context82.next = 17;
-              break;
-            }
-            _context82.next = 14;
-            return readVideoServiceStatus({
-              timeoutMs: 1200
-            });
-          case 14:
-            _context82.t0 = _context82.sent;
-            _context82.next = 18;
-            break;
-          case 17:
-            _context82.t0 = null;
-          case 18:
-            regeneratedUnifiedStatus = _context82.t0;
-            if (!(chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages)) {
-              _context82.next = 21;
-              break;
-            }
-            return _context82.abrupt("return");
-          case 21:
-            useUnifiedRegenerate = Boolean((regeneratedUnifiedStatus === null || regeneratedUnifiedStatus === void 0 ? void 0 : regeneratedUnifiedStatus.configured) && String((regeneratedUnifiedStatus === null || regeneratedUnifiedStatus === void 0 ? void 0 : regeneratedUnifiedStatus.model) || '').trim());
-            isFirstMessage = newMessages.length === 1;
-            streamSessionId = currentSessionId;
-            requestController = new AbortController();
-            beginWindowTurn(streamSessionId, requestController);
-            requestChatForTurn = useUnifiedRegenerate ? getUnifiedRequest() : requestChat;
-            turnStreamOutput = useUnifiedRegenerate ? false : config.streamOutput;
-            streamSyncGuard = null;
-            variants = (_existingModelMsg = existingModelMsg) !== null && _existingModelMsg !== void 0 && _existingModelMsg.variants ? _toConsumableArray(existingModelMsg.variants) : [];
-            if (existingModelMsg && variants.length === 0) {
-              variants.push({
-                content: existingModelMsg.content || '',
-                reasoningContent: existingModelMsg.reasoningContent || '',
-                modelName: existingModelMsg.modelName || config.model,
-                timestamp: existingModelMsg.timestamp,
-                timestampRaw: existingModelMsg.timestampRaw,
-                editedAt: existingModelMsg.editedAt
+  const submitEditedMessage = async (index) => {
+      if (!canCommitEdit(index)) return;
+      if (!editingMessageContent.trim()) {
+          updateEdit(null);
+          return;
+      }
+      
+      const videoPreservedContent = preserveVideoEvidence(messages[index]?.content, editingMessageContent);
+      const editedContent = preserveTextAttachment(messages[index]?.content, videoPreservedContent);
+      const editResult = prepareUserMessageEdit(messages, index, editedContent, getTimestamp());
+      const newHistoryForAPI = editResult.messages;
+      const streamSessionId = currentSessionId;
+      const route = await a5ResolveRoute();
+      if (!route || !canCommitEdit(index) || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      const requestController = new AbortController();
+      if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
+      const previousMessagesForTitle = messages;
+      beginWindowTurn(streamSessionId, requestController);
+      let streamSnapshot = newHistoryForAPI;
+      const requestChatForTurn = route.request;
+      const turnStreamOutput = route.useUnifiedChat ? false : config.streamOutput;
+      let streamSyncGuard = null;
+
+      try {
+          const { url, headers, payload } = await generatePayload(newHistoryForAPI, false);
+          if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
+          const response = await requestChatForTurn({ url, headers, payload, signal: requestController.signal });
+          
+          if (!turnStreamOutput) {
+              const data = await response.json();
+              const parsedMessage = a5ReadCompletedReply(data, requestController, { unified: route.useUnifiedChat });
+              let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
+              const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
+              if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
+              if (!aiText && !reasoningText) aiText = "无回复";
+              aiText = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newHistoryForAPI.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+              a5AssertTurn(requestController);
+              const finalMsgs = [...newHistoryForAPI, {
+                  role: 'model', content: aiText, reasoningContent: reasoningText, timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: config.model,
+                  variants: [{ content: aiText, reasoningContent: reasoningText, modelName: config.model, timestamp: getTimestamp() }], currentVariantIndex: 0
+              }];
+              streamSnapshot = finalMsgs;
+              displayTurn(requestController, finalMsgs);
+              const completedSession = { id: streamSessionId, title: '新对话', messages: finalMsgs, timestamp: Date.now() };
+              await idbPutSessionSafe(completedSession, { allowTruncate: true });
+              await resyncAfterRecoveredSessionSave(completedSession, { allowTruncate: true });
+              if (currentSessionIdRef.current === streamSessionId) updateEdit(null);
+              a5ForgetTurnDraft(streamSessionId);
+          } else {
+              const fragment = await a5TrackStream(response, requestController, { hide: streamingToolFirstRequired(payload.messages), guard: streamSyncGuard });
+              a5AssertTurn(requestController);
+              let aiText = fragment.text;
+              let reasoningText = fragment.reasoning;
+
+              const searchResult = await resolveStreamingToolRequests({
+                  initialText: aiText, initialReasoning: reasoningText,
+                  basePayload: payload, url, headers, signal: requestController.signal
               });
-            }
-            if (existingModelMsg && variants.length) {
-              oldIndex = (_existingModelMsg$cur = existingModelMsg.currentVariantIndex) !== null && _existingModelMsg$cur !== void 0 ? _existingModelMsg$cur : 0;
-              if (variants[oldIndex]) variants[oldIndex] = _objectSpread(_objectSpread({}, variants[oldIndex]), {}, {
-                timestamp: existingModelMsg.timestamp,
-                timestampRaw: existingModelMsg.timestampRaw,
-                editedAt: existingModelMsg.editedAt
+              aiText = searchResult.text;
+              reasoningText = searchResult.reasoning;
+              let cleanedAiText2 = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newHistoryForAPI.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+              let fd = cleanedAiText2;
+              const tm = fd.match(/<think>([\s\S]*?)<\/think>/);
+              if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
+              a5AssertTurn(requestController);
+              const finalModel = commitStreamedMessageVariant({
+                  role: 'model', content: '', reasoningContent: '', timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: config.model,
+                  variants: [{ content: '', reasoningContent: '', modelName: config.model, timestamp: getTimestamp() }], currentVariantIndex: 0
+              }, 0, fd, reasoningText, getTimestamp());
+              finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
+              finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(item => item.label).join('\n') : undefined;
+              a5AssertTurn(requestController);
+              const finalMsgs = [...newHistoryForAPI, finalModel];
+              streamSnapshot = finalMsgs;
+              displayTurn(requestController, finalMsgs);
+              cancelPendingTurnSave(requestController);
+              await syncStreamTerminalSession({
+                  id: streamSessionId,
+                  title: '新对话',
+                  messages: finalMsgs,
+                  timestamp: Date.now()
+              }, streamSyncGuard, { terminalState: 'completed', allowTruncate: true });
+              if (currentSessionIdRef.current === streamSessionId) updateEdit(null);
+              a5ForgetTurnDraft(streamSessionId);
+          }
+          a5MaybeNameFirstReply(streamSessionId, previousMessagesForTitle, streamSnapshot, route);
+      } catch (err) {
+          a5MarkTurnFailure(requestController, err, [], streamSyncGuard);
+      } finally {
+          abortStreamSyncGuard(streamSyncGuard);
+          finishWindowTurn(requestController);
+      }
+  };
+
+  const handleRegenerate = async () => {
+      if (isLoading || chatAbortControllerRef.current || editingMessageIndex !== null || messages.length === 0) return;
+      if (!window.XingyueHostSync?.isLocalWriter?.()) { showToast('当前设备为只读，先切换为可继续聊天的设备'); return; }
+      let newMessages = [...messages];
+      let existingModelMsg = null;
+      
+      if (newMessages[newMessages.length - 1].role === 'model') { existingModelMsg = newMessages.pop(); }
+      if (newMessages.length === 0) return;
+      const regeneratedUser = [...newMessages].reverse().find(message => message?.role === 'user');
+      if (regeneratedUser?.video?.transport === 'unified') {
+          showToast('原视频不会随重新生成自动重传；请重新选择原片后再发送。');
+          return;
+      }
+      const route = await a5ResolveRoute();
+      if (!route || chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages
+          || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      const streamSessionId = currentSessionId;
+      const requestController = new AbortController();
+      if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
+      const previousMessagesForTitle = messages;
+      beginWindowTurn(streamSessionId, requestController);
+      const requestChatForTurn = route.request;
+      const turnStreamOutput = route.useUnifiedChat ? false : config.streamOutput;
+      let streamSyncGuard = null;
+
+      let variants = existingModelMsg?.variants ? [...existingModelMsg.variants] : [];
+      if (existingModelMsg && variants.length === 0) {
+          variants.push({ content: existingModelMsg.content || '', reasoningContent: existingModelMsg.reasoningContent || '', modelName: existingModelMsg.modelName || config.model, timestamp: existingModelMsg.timestamp, timestampRaw: existingModelMsg.timestampRaw, editedAt: existingModelMsg.editedAt });
+      }
+      
+      if (existingModelMsg && variants.length) {
+          const oldIndex = existingModelMsg.currentVariantIndex ?? 0;
+          if (variants[oldIndex]) variants[oldIndex] = { ...variants[oldIndex], timestamp: existingModelMsg.timestamp,
+              timestampRaw: existingModelMsg.timestampRaw, editedAt: existingModelMsg.editedAt };
+      }
+      const generationTime = Date.now();
+      const generationStamp = getTimestamp(generationTime);
+      const newVariantIndex = variants.length;
+      variants.push({ content: '', reasoningContent: '', modelName: config.model, timestamp: generationStamp, timestampRaw: generationTime });
+
+      const updatedModelMsg = { ...existingModelMsg, role: 'model', variants: variants, currentVariantIndex: newVariantIndex, content: '', editedAt: undefined, reasoningContent: '', modelName: config.model, timestamp: generationStamp, timestampRaw: generationTime };
+      delete updatedModelMsg.displayContent;
+      const streamingStartMessages = [...newMessages, updatedModelMsg];
+      let streamSnapshot = streamingStartMessages;
+
+      try {
+          const { url, headers, payload } = await generatePayload(newMessages, true);
+          if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
+          const response = await requestChatForTurn({ url, headers, payload, signal: requestController.signal });
+          
+          if (!turnStreamOutput) {
+              const data = await response.json();
+              const parsedMessage = a5ReadCompletedReply(data, requestController, { unified: route.useUnifiedChat });
+              let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
+              const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
+              if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
+              if (!aiText && !reasoningText) aiText = "无回复";
+              aiText = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newMessages.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+              const finalMsgs = (streamSnapshot || streamingStartMessages).map((message, index, allMessages) => {
+                  if (index !== allMessages.length - 1 || message?.role !== 'model') return message;
+                  const finalVariants = Array.isArray(message.variants) ? [...message.variants] : [];
+                  finalVariants[newVariantIndex] = {
+                      ...(finalVariants[newVariantIndex] || {}),
+                      content: aiText,
+                      reasoningContent: reasoningText,
+                      modelName: config.model,
+                      timestamp: generationStamp
+                  };
+                  return { ...message, content: aiText, reasoningContent: reasoningText, variants: finalVariants, currentVariantIndex: newVariantIndex };
               });
-            }
-            generationTime = Date.now();
-            generationStamp = getTimestamp(generationTime);
-            newVariantIndex = variants.length;
-            variants.push({
-              content: '',
-              reasoningContent: '',
-              modelName: config.model,
-              timestamp: generationStamp,
-              timestampRaw: generationTime
-            });
-            updatedModelMsg = _objectSpread(_objectSpread({}, existingModelMsg), {}, {
-              role: 'model',
-              variants: variants,
-              currentVariantIndex: newVariantIndex,
-              content: '',
-              editedAt: undefined,
-              reasoningContent: '',
-              modelName: config.model,
-              timestamp: generationStamp,
-              timestampRaw: generationTime
-            });
-            delete updatedModelMsg.displayContent;
-            streamingStartMessages = [].concat(_toConsumableArray(newMessages), [updatedModelMsg]);
-            streamSnapshot = streamingStartMessages;
-            displayTurn(requestController, streamingStartMessages);
-            _context82.prev = 41;
-            _context82.next = 44;
-            return generatePayload(newMessages, true);
-          case 44:
-            _yield$generatePayloa2 = _context82.sent;
-            url = _yield$generatePayloa2.url;
-            headers = _yield$generatePayloa2.headers;
-            payload = _yield$generatePayloa2.payload;
-            if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
-            _context82.next = 51;
-            return requestChatForTurn({
-              url: url,
-              headers: headers,
-              payload: payload,
-              signal: requestController.signal
-            });
-          case 51:
-            response = _context82.sent;
-            if (turnStreamOutput) {
-              _context82.next = 76;
-              break;
-            }
-            _context82.next = 55;
-            return response.json();
-          case 55:
-            data = _context82.sent;
-            parsedMessage = readChatMessage(data);
-            aiText = parsedMessage.content;
-            reasoningText = parsedMessage.reasoningContent;
-            thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
-            if (thinkMatch) {
-              reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : '');
-              aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            if (!aiText && !reasoningText) aiText = "无回复";
-            _context82.next = 64;
-            return finalizeAssistantText(aiText, {
-              sessionId: currentSessionId,
-              messageCount: newMessages.length + 1,
-              request: {
-                payload: payload,
-                url: url,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 64:
-            aiText = _context82.sent;
-            finalMsgs = (streamSnapshot || streamingStartMessages).map(function (message, index, allMessages) {
-              if (index !== allMessages.length - 1 || (message === null || message === void 0 ? void 0 : message.role) !== 'model') return message;
-              var finalVariants = Array.isArray(message.variants) ? _toConsumableArray(message.variants) : [];
-              finalVariants[newVariantIndex] = _objectSpread(_objectSpread({}, finalVariants[newVariantIndex] || {}), {}, {
-                content: aiText,
-                reasoningContent: reasoningText,
-                modelName: config.model,
-                timestamp: generationStamp
+              a5AssertTurn(requestController);
+              streamSnapshot = finalMsgs;
+              displayTurn(requestController, finalMsgs);
+              const completedSession = { id: streamSessionId, title: '新对话', messages: finalMsgs, timestamp: Date.now() };
+              await idbPutSessionSafe(completedSession);
+              await resyncAfterRecoveredSessionSave(completedSession);
+              a5ForgetTurnDraft(streamSessionId);
+          } else {
+              const fragment = await a5TrackStream(response, requestController, { hide: streamingToolFirstRequired(payload.messages), guard: streamSyncGuard });
+              a5AssertTurn(requestController);
+              let aiText = fragment.text;
+              let reasoningText = fragment.reasoning;
+
+              const searchResult = await resolveStreamingToolRequests({
+                  initialText: aiText, initialReasoning: reasoningText,
+                  basePayload: payload, url, headers, signal: requestController.signal
               });
-              return _objectSpread(_objectSpread({}, message), {}, {
-                content: aiText,
-                reasoningContent: reasoningText,
-                variants: finalVariants,
-                currentVariantIndex: newVariantIndex
-              });
-            });
-            streamSnapshot = finalMsgs;
-            displayTurn(requestController, finalMsgs);
-            completedSession = {
-              id: streamSessionId,
-              title: '新对话',
-              messages: finalMsgs,
-              timestamp: Date.now()
-            };
-            _context82.next = 71;
-            return idbPutSessionSafe(completedSession);
-          case 71:
-            _context82.next = 73;
-            return resyncAfterRecoveredSessionSave(completedSession);
-          case 73:
-            if (isFirstMessage) autoGenerateTitle(streamSessionId, [].concat(_toConsumableArray(newMessages), [{
-              role: 'model',
-              content: aiText
-            }]));
-            _context82.next = 124;
-            break;
-          case 76:
-            reader = response.body.getReader();
-            decoder = new TextDecoder("utf-8");
-            _aiText2 = "";
-            _reasoningText2 = "";
-            buffer = "";
-            holdStreamingDraft = streamingToolFirstRequired(payload.messages);
-            finalContentToTitle = "";
-          case 83:
-            if (!true) {
-              _context82.next = 124;
-              break;
-            }
-            _context82.next = 86;
-            return reader.read();
-          case 86:
-            _yield$reader$read2 = _context82.sent;
-            done = _yield$reader$read2.done;
-            value = _yield$reader$read2.value;
-            if (!done) {
-              _context82.next = 117;
-              break;
-            }
-            tail = consumeBufferedStreamTail(buffer, _aiText2, _reasoningText2);
-            _aiText2 = tail.text;
-            _reasoningText2 = tail.reasoning;
-            buffer = '';
-            _context82.next = 96;
-            return resolveStreamingToolRequests({
-              initialText: _aiText2,
-              initialReasoning: _reasoningText2,
-              basePayload: payload,
-              url: url,
-              headers: headers,
-              signal: requestController.signal
-            });
-          case 96:
-            searchResult = _context82.sent;
-            _aiText2 = searchResult.text;
-            _reasoningText2 = searchResult.reasoning;
-            _context82.next = 101;
-            return finalizeAssistantText(_aiText2, {
-              sessionId: currentSessionId,
-              messageCount: newMessages.length + 1,
-              request: {
-                payload: payload,
-                url: url,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 101:
-            cleanedAiText3 = _context82.sent;
-            fd = cleanedAiText3;
-            tm = fd.match(/<think>([\s\S]*?)<\/think>/);
-            if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            finalModel = commitStreamedMessageVariant(updatedModelMsg, newVariantIndex, fd, _reasoningText2, generationStamp);
-            finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
-            finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(function (item) {
-              return item.label;
-            }).join('\n') : undefined;
-            _finalMsgs2 = [].concat(_toConsumableArray(newMessages), [finalModel]);
-            streamSnapshot = _finalMsgs2;
-            displayTurn(requestController, _finalMsgs2);
-            cancelPendingTurnSave(requestController);
-            _context82.next = 114;
-            return syncCompletedStreamSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: _finalMsgs2,
-              timestamp: Date.now()
-            }, streamSyncGuard);
-          case 114:
-            finalContentToTitle = fd;
-            if (isFirstMessage) autoGenerateTitle(streamSessionId, [].concat(_toConsumableArray(newMessages), [{
-              role: 'model',
-              content: finalContentToTitle
-            }]));
-            return _context82.abrupt("break", 124);
-          case 117:
-            buffer += decoder.decode(value, {
-              stream: true
-            });
-            lines = buffer.split('\n');
-            buffer = lines.pop();
-            _iterator13 = _createForOfIteratorHelper(lines);
-            try {
-              for (_iterator13.s(); !(_step13 = _iterator13.n()).done;) {
-                line = _step13.value;
-                line = line.trim();
-                delta = readStreamLine(line);
-                if (delta) {
-                  touchStreamSyncGuard(streamSyncGuard);
-                  try {
-                    _reasoningText2 += delta.reasoningContent;
-                    _aiText2 += delta.content;
-                    displayReasoning = _reasoningText2;
-                    displayContent = _aiText2;
-                    _thinkMatch2 = _aiText2.match(/<think>([\s\S]*?)(<\/think>|$)/);
-                    if (_thinkMatch2) {
-                      displayReasoning = (_reasoningText2 ? _reasoningText2 + '\n' : '') + _thinkMatch2[1].trim();
-                      displayContent = _aiText2.replace(/<think>[\s\S]*?(<\/think>|$)/, '').trim();
-                    }
-                    displayContent = (_window$XingyueDiaryI4 = (_window$XingyueDiaryI5 = window.XingyueDiaryIntent) === null || _window$XingyueDiaryI5 === void 0 ? void 0 : _window$XingyueDiaryI5.stripForDisplay(displayContent)) !== null && _window$XingyueDiaryI4 !== void 0 ? _window$XingyueDiaryI4 : displayContent;
-                    displayContent = (_window$XingyueMemory11 = (_window$XingyueMemory12 = window.XingyueMemoryCandidateIntent) === null || _window$XingyueMemory12 === void 0 ? void 0 : _window$XingyueMemory12.stripForDisplay(displayContent)) !== null && _window$XingyueMemory11 !== void 0 ? _window$XingyueMemory11 : displayContent;
-                    displayContent = stripVaultReadForDisplay(displayContent);
-                    displayContent = processHealthTag(displayContent);
-                    finalContentToTitle = displayContent;
-                    msgs = _toConsumableArray(streamSnapshot);
-                    last = msgs[msgs.length - 1];
-                    last.variants[newVariantIndex].content = displayContent;
-                    last.variants[newVariantIndex].reasoningContent = displayReasoning;
-                    last.content = displayContent;
-                    last.reasoningContent = displayReasoning;
-                    if (!holdStreamingDraft) displayTurn(requestController, streamSnapshot = msgs);
-                  } catch (e) {}
-                }
-              }
-            } catch (err) {
-              _iterator13.e(err);
-            } finally {
-              _iterator13.f();
-            }
-            _context82.next = 83;
-            break;
-          case 124:
-            _context82.next = 151;
-            break;
-          case 126:
-            _context82.prev = 126;
-            _context82.t1 = _context82["catch"](41);
-            if (!isAbortError(_context82.t1)) {
-              _context82.next = 138;
-              break;
-            }
-            if (!(((_streamSyncGuard4 = streamSyncGuard) === null || _streamSyncGuard4 === void 0 ? void 0 : _streamSyncGuard4.state) === 'streaming')) {
-              _context82.next = 132;
-              break;
-            }
-            _context82.next = 132;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: streamSnapshot || streamingStartMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'stopped'
-            });
-          case 132:
-            if (streamSyncGuard) {
-              _context82.next = 136;
-              break;
-            }
-            displayTurn(requestController, messages);
-            _context82.next = 136;
-            return idbPutSessionSafe({
-              id: streamSessionId,
-              title: '新对话',
-              messages: messages,
-              timestamp: Date.now()
-            });
-          case 136:
-            showToast('已停止重新生成，当前版本已保留');
-            return _context82.abrupt("return");
-          case 138:
-            failedContent = "\u9519\u8BEF: ".concat(_context82.t1.message);
-            failedMessages = (streamSnapshot || streamingStartMessages).map(function (message, index, allMessages) {
-              if (index !== allMessages.length - 1 || (message === null || message === void 0 ? void 0 : message.role) !== 'model') return message;
-              var failedVariants = Array.isArray(message.variants) ? _toConsumableArray(message.variants) : [];
-              failedVariants[newVariantIndex] = _objectSpread(_objectSpread({}, failedVariants[newVariantIndex] || {}), {}, {
-                content: failedContent,
-                reasoningContent: message.reasoningContent || '',
-                modelName: config.model,
-                timestamp: getTimestamp()
-              });
-              return _objectSpread(_objectSpread({}, message), {}, {
-                content: failedContent,
-                variants: failedVariants,
-                currentVariantIndex: newVariantIndex
-              });
-            });
-            streamSnapshot = failedMessages;
-            if (((_activeTurnRef$curren8 = activeTurnRef.current) === null || _activeTurnRef$curren8 === void 0 ? void 0 : _activeTurnRef$curren8.sessionId) === currentSessionIdRef.current) setError(_context82.t1.message);
-            displayTurn(requestController, failedMessages);
-            if (!(((_streamSyncGuard5 = streamSyncGuard) === null || _streamSyncGuard5 === void 0 ? void 0 : _streamSyncGuard5.state) === 'streaming')) {
-              _context82.next = 148;
-              break;
-            }
-            _context82.next = 146;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            });
-          case 146:
-            _context82.next = 151;
-            break;
-          case 148:
-            if (streamSyncGuard) {
-              _context82.next = 151;
-              break;
-            }
-            _context82.next = 151;
-            return idbPutSessionSafe({
-              id: streamSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            });
-          case 151:
-            _context82.prev = 151;
-            if (!(((_streamSyncGuard6 = streamSyncGuard) === null || _streamSyncGuard6 === void 0 ? void 0 : _streamSyncGuard6.state) === 'streaming')) {
-              _context82.next = 155;
-              break;
-            }
-            _context82.next = 155;
-            return syncStreamTerminalSession({
-              id: streamSessionId,
-              title: '新对话',
-              messages: streamSnapshot || streamingStartMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            })["catch"](function () {
-              return abortStreamSyncGuard(streamSyncGuard);
-            });
-          case 155:
-            finishWindowTurn(requestController);
-            return _context82.finish(151);
-          case 157:
-          case "end":
-            return _context82.stop();
-        }
-      }, _callee78, null, [[41, 126, 151, 157]]);
-    }));
-    return function handleRegenerate() {
-      return _ref106.apply(this, arguments);
-    };
-  }();
-  var handleSend = /*#__PURE__*/function () {
-    var _ref107 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee80() {
-      var _historySessionsRef$c, _pendingVideoRef$curr, _pendingTextAttachmen, _window$XingyueHostSy38, _window$XingyueHostSy39, _config$baseUrl3, _config$model2, _unifiedVideoStatus6;
-      var trimmedInput, activeSessionId, now, nowTimestampStr, isFirstMessage, requestController, videoResult, unifiedVideoStatus, useUnifiedChat, textAttachmentResult, selectedVideo, selectedTextAttachment, videoGeneration, videoSessionIsCurrent, stopBeforeAttachment, _unifiedVideoStatus, _unifiedVideoStatus2, _config$baseUrl2, _config$model, videoClient, videoController, _videoResult, rawStatus, videoStatus, cancelled, message, userMessage, newHistory, deferChatCommit, streamSnapshot, rememberBody, _window$XingyueAgentC27, _window$XingyueAgentC28, client, result, receipt, assistantMessage, recordedHistory, completedSession, _unifiedVideoStatus3, _unifiedVideoStatus4, markUnifiedVideoFailure, _generated$payload, _generated$payload2, _generated$payload3, _generated$payload4, _unifiedVideoStatus5, generated, sourceMessages, latestUserIndex, index, _sourceMessages$index, latestApiMessage, latestContent, latestText, unifiedText, unifiedHistory, requestId, selectedVideoForRequest, unifiedResult, aiText, reasoningText, thinkMatch, unifiedModel, _assistantMessage, finalMsgs, existingSession, existingTitle, _completedSession, _cancelled, _message, requestChatForTurn, turnStreamOutput, turnModelName, streamSyncGuard, _payload$tools, _yield$generatePayloa3, url, headers, payload, endpointUrl, conversationMessages, _aiText3, _reasoningText3, toolCallLog, historyTurn, webResearch, initialWebRequest, browserClickRequest, requireChromeBridgeRead, requireNaturalBrowserAction, requireBrowserElements, requireCurrentBrowserRead, naturalActionRecoveryAttempted, maxRounds, retrievalPlan, _loop6, _ret4, round, _thinkMatch3, toolCallSummary, _finalMsgs3, _completedSession2, response, data, parsedMessage, _aiText4, _reasoningText4, _thinkMatch4, _finalMsgs4, _completedSession3, streamPayload, holdStreamingDraft, _response, reader, decoder, _aiText5, _reasoningText5, streamingPlaceholder, streamingStartMessages, buffer, finalContentToTitle, _yield$reader$read3, done, value, tail, searchResult, cleanedAiText, finalDisplay, thinkMatchFinal, finalModel, _finalMsgs5, lines, _iterator15, _step15, line, delta, _window$XingyueDiaryI6, _window$XingyueDiaryI7, _window$XingyueMemory13, _window$XingyueMemory14, displayReasoning, displayContent, _thinkMatch5, newMsgs, lastMsg, _activeTurnRef$curren9, _streamSyncGuard8, _streamSyncGuard7, stoppedMessages, failedMessages, last, _last$variants, errContent, _streamSyncGuard9, continuityMessages, continuityLast, continuityText;
-      return _regeneratorRuntime().wrap(function _callee80$(_context88) {
-        while (1) switch (_context88.prev = _context88.next) {
-          case 0:
-            if (!(isLoading || chatAbortControllerRef.current || videoAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId)) {
-              _context88.next = 2;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 2:
-            if (!(editingMessageIndex !== null)) {
-              _context88.next = 5;
-              break;
-            }
-            showToast('请先保存或取消正在编辑的消息');
-            return _context88.abrupt("return");
-          case 5:
-            if (storageInitialized) {
-              _context88.next = 8;
-              break;
-            }
-            showToast('正在核对主机里的最新窗口，当前缓存暂时只读');
-            return _context88.abrupt("return");
-          case 8:
-            if (!(((_historySessionsRef$c = historySessionsRef.current.find(function (session) {
-              return String(session.id) === String(currentSessionIdRef.current);
-            })) === null || _historySessionsRef$c === void 0 ? void 0 : _historySessionsRef$c.archived) === true)) {
-              _context88.next = 11;
-              break;
-            }
-            showToast('这个窗口在历史归档中，请先恢复再继续聊天');
-            return _context88.abrupt("return");
-          case 11:
-            if (!(!input.trim() && attachments.length === 0 && !((_pendingVideoRef$curr = pendingVideoRef.current) !== null && _pendingVideoRef$curr !== void 0 && _pendingVideoRef$curr.file) && !((_pendingTextAttachmen = pendingTextAttachmentRef.current) !== null && _pendingTextAttachmen !== void 0 && _pendingTextAttachmen.file))) {
-              _context88.next = 13;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 13:
-            if ((_window$XingyueHostSy38 = window.XingyueHostSync) !== null && _window$XingyueHostSy38 !== void 0 && (_window$XingyueHostSy39 = _window$XingyueHostSy38.isLocalWriter) !== null && _window$XingyueHostSy39 !== void 0 && _window$XingyueHostSy39.call(_window$XingyueHostSy38)) {
-              _context88.next = 16;
-              break;
-            }
-            showToast("\u8BF7\u5148\u70B9\u51FB\u201C\u540C\u6B65\u6700\u65B0\u6D88\u606F\u5E76\u5728".concat(desktopBridgeAvailable ? '电脑' : '手机', "\u7EE7\u7EED\u201D"));
-            return _context88.abrupt("return");
-          case 16:
-            trimmedInput = input.trim();
-            activeSessionId = currentSessionId || function () {
-              var newId = createSessionId();
-              setCurrentSessionId(newId);
-              currentSessionIdRef.current = newId;
-              return newId;
-            }();
-            now = new Date();
-            nowTimestampStr = getTimestamp();
-            isFirstMessage = messages.length === 0;
-            requestController = new AbortController();
-            beginWindowTurn(activeSessionId, requestController);
-            videoResult = null;
-            unifiedVideoStatus = null;
-            useUnifiedChat = false;
-            textAttachmentResult = null;
-            selectedVideo = pendingVideoRef.current;
-            selectedTextAttachment = pendingTextAttachmentRef.current;
-            videoGeneration = videoGenerationRef.current;
-            videoSessionIsCurrent = function videoSessionIsCurrent() {
-              return videoGeneration === videoGenerationRef.current && currentSessionIdRef.current === activeSessionId;
-            };
-            stopBeforeAttachment = function stopBeforeAttachment(message) {
-              finishWindowTurn(requestController);
+              aiText = searchResult.text;
+              reasoningText = searchResult.reasoning;
+              let cleanedAiText3 = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newMessages.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+              let fd = cleanedAiText3;
+              const tm = fd.match(/<think>([\s\S]*?)<\/think>/);
+              if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
+              a5AssertTurn(requestController);
+              const finalModel = commitStreamedMessageVariant(updatedModelMsg, newVariantIndex, fd, reasoningText, generationStamp);
+              finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
+              finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(item => item.label).join('\n') : undefined;
+              const finalMsgs = [...newMessages, finalModel];
+              a5AssertTurn(requestController);
+              streamSnapshot = finalMsgs;
+              displayTurn(requestController, finalMsgs);
+              cancelPendingTurnSave(requestController);
+              await syncCompletedStreamSession({
+                  id: streamSessionId,
+                  title: '新对话',
+                  messages: finalMsgs,
+                  timestamp: Date.now()
+              }, streamSyncGuard);
+              a5ForgetTurnDraft(streamSessionId);
+          }
+          a5MaybeNameFirstReply(streamSessionId, previousMessagesForTitle, streamSnapshot, route);
+      } catch (err) {
+          a5MarkTurnFailure(requestController, err, messages, streamSyncGuard);
+      } finally {
+          abortStreamSyncGuard(streamSyncGuard);
+          finishWindowTurn(requestController);
+      }
+  };
+
+  const handleSend = async () => {
+      // React state 在同一 tick 内尚未重绘；先看 ref，避免双击导致同一视频重复上传/计费。
+      if (isLoading || chatAbortControllerRef.current || videoAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId) return;
+      if (editingMessageIndex !== null) { showToast('请先保存或取消正在编辑的消息'); return; }
+      if (!storageInitialized) {
+          showToast('正在核对主机里的最新窗口，当前缓存暂时只读');
+          return;
+      }
+      if (historySessionsRef.current.find(session => String(session.id) === String(currentSessionIdRef.current))?.archived === true) {
+          showToast('这个窗口在历史归档中，请先恢复再继续聊天');
+          return;
+      }
+      if (!input.trim() && attachments.length === 0 && !pendingVideoRef.current?.file && !pendingTextAttachmentRef.current?.file) return;
+      if (!window.XingyueHostSync?.isLocalWriter?.()) {
+          showToast(`请先点击“同步最新消息并在${desktopBridgeAvailable ? '电脑' : '手机'}继续”`);
+          return;
+      }
+      
+      const trimmedInput = input.trim();
+      const selectedVideo = pendingVideoRef.current;
+      const selectedTextAttachment = pendingTextAttachmentRef.current;
+      const rememberBody = parseExplicitRememberCommand(trimmedInput);
+      const attachmentIssue = selectedVideo?.file && selectedTextAttachment?.file
+          ? '视频和文本附件不能同时发送，请选择单个视频或图片加 1 个文本文件。'
+          : selectedVideo?.file && selectedVideo.phase !== 'selected'
+              ? (selectedVideo.error || '视频尚未准备好；消息未发送。')
+              : selectedTextAttachment?.file && (selectedTextAttachment.phase !== 'ready' || typeof selectedTextAttachment.text !== 'string')
+                  ? (selectedTextAttachment.error || '文本附件尚未准备好；消息未发送。') : '';
+      if (attachmentIssue) { setError(attachmentIssue); showToast(attachmentIssue); return; }
+      const route = await a5ResolveRoute({ video: selectedVideo, remember: Boolean(rememberBody && !selectedVideo?.file) });
+      if (!route || chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages
+          || a5ComposerSnapshotRef.current.input !== input || a5ComposerSnapshotRef.current.attachments !== attachments
+          || pendingVideoRef.current !== selectedVideo || pendingTextAttachmentRef.current !== selectedTextAttachment
+          || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      const { status: unifiedVideoStatus, useUnifiedChat } = route;
+      const activeSessionId = currentSessionId || (() => { const newId = createSessionId(); a4RegisterNewWindow(newId); setCurrentSessionId(newId); currentSessionIdRef.current = newId; return newId; })();
+      const now = new Date(); const nowTimestampStr = getTimestamp();
+      const isFirstMessage = messages.length === 0;
+      const requestController = new AbortController();
+      if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
+      const previousMessagesForTitle = messages;
+      beginWindowTurn(activeSessionId, requestController);
+      try {
+          let videoResult = null;
+          let textAttachmentResult = null;
+          const videoGeneration = videoGenerationRef.current;
+          const videoSessionIsCurrent = () => videoGeneration === videoGenerationRef.current && currentSessionIdRef.current === activeSessionId;
+          const stopBeforeAttachment = message => {
+              if (!a5OwnsTurn(requestController) || currentSessionIdRef.current !== activeSessionId) return;
               setError(message);
               showToast(message);
-            };
-            if (!(selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file && selectedTextAttachment !== null && selectedTextAttachment !== void 0 && selectedTextAttachment.file)) {
-              _context88.next = 35;
-              break;
-            }
-            stopBeforeAttachment('视频和文本附件不能同时发送，请选择单个视频或图片加 1 个文本文件。');
-            return _context88.abrupt("return");
-          case 35:
-            if (!(selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file)) {
-              _context88.next = 100;
-              break;
-            }
-            if (!(selectedVideo.phase !== 'selected')) {
-              _context88.next = 39;
-              break;
-            }
-            stopBeforeAttachment(selectedVideo.error || '视频信息尚未准备好，请先点击重试；未发送聊天消息。');
-            return _context88.abrupt("return");
-          case 39:
-            if (!isUnifiedVideoMode()) {
-              _context88.next = 54;
-              break;
-            }
-            if (!(!desktopBridgeAvailable && localAgentStatus.state !== 'online')) {
-              _context88.next = 43;
-              break;
-            }
-            stopBeforeAttachment('统一视频直读需要电脑主机在线；视频尚未上传。可切换“旧方式”后继续普通聊天。');
-            return _context88.abrupt("return");
-          case 43:
-            _context88.next = 45;
-            return readVideoServiceStatus({
-              timeoutMs: 1500
-            });
-          case 45:
-            unifiedVideoStatus = _context88.sent;
-            if (!(!videoSessionIsCurrent() || chatAbortControllerRef.current !== requestController)) {
-              _context88.next = 48;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 48:
-            if (!(!((_unifiedVideoStatus = unifiedVideoStatus) !== null && _unifiedVideoStatus !== void 0 && _unifiedVideoStatus.configured) || !String(((_unifiedVideoStatus2 = unifiedVideoStatus) === null || _unifiedVideoStatus2 === void 0 ? void 0 : _unifiedVideoStatus2.model) || '').trim())) {
-              _context88.next = 51;
-              break;
-            }
-            stopBeforeAttachment('统一视频模型尚未配置；视频尚未上传。请先配置视频模型，或在设置切换“旧方式”。');
-            return _context88.abrupt("return");
-          case 51:
-            useUnifiedChat = true;
-            _context88.next = 100;
-            break;
-          case 54:
-            if (!(!config.apiKey || !((_config$baseUrl2 = config.baseUrl) !== null && _config$baseUrl2 !== void 0 && _config$baseUrl2.trim()) || !((_config$model = config.model) !== null && _config$model !== void 0 && _config$model.trim()))) {
-              _context88.next = 60;
-              break;
-            }
-            finishWindowTurn(requestController);
-            setSettingsOpen(true);
-            setActiveTab('general');
-            setError('请先配置正式聊天模型，再发送视频；视频尚未上传。');
-            return _context88.abrupt("return");
-          case 60:
-            videoClient = getVideoClient();
-            if (!(!videoClient || typeof videoClient.status !== 'function' || typeof videoClient.analyze !== 'function')) {
-              _context88.next = 64;
-              break;
-            }
-            stopBeforeAttachment('视频接口模块尚未加载，视频尚未上传。');
-            return _context88.abrupt("return");
-          case 64:
-            if (!(typeof composeVideoMessage !== 'function')) {
-              _context88.next = 67;
-              break;
-            }
-            stopBeforeAttachment('视频文字依据模块尚未加载，视频尚未上传。');
-            return _context88.abrupt("return");
-          case 67:
-            videoController = new AbortController();
-            videoAbortControllerRef.current = videoController;
-            updatePendingVideo(function (previous) {
-              return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                phase: 'analyzing',
-                progress: '正在检查视频服务…',
-                error: ''
-              }) : previous;
-            });
-            _context88.prev = 70;
-            _context88.next = 73;
-            return Promise.resolve(videoClient.status());
-          case 73:
-            rawStatus = _context88.sent;
-            videoStatus = rawStatus !== null && rawStatus !== void 0 && rawStatus.video && rawStatus.baseUrl === undefined ? rawStatus.video : rawStatus;
-            if (!(!(videoStatus !== null && videoStatus !== void 0 && videoStatus.configured) || !String((videoStatus === null || videoStatus === void 0 ? void 0 : videoStatus.model) || '').trim())) {
-              _context88.next = 77;
-              break;
-            }
-            throw new Error('请先在视频设置中配置 Gemini 视频模型；视频尚未上传。');
-          case 77:
-            if (videoSessionIsCurrent()) {
-              _context88.next = 79;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 79:
-            _context88.next = 81;
-            return videoClient.analyze(selectedVideo.file, {
-              question: trimmedInput || '请描述这个视频中发生了什么，并区分画面、声音与推测。',
-              signal: videoController.signal,
-              onProgress: function onProgress(progress) {
-                if (videoSessionIsCurrent() && videoAbortControllerRef.current === videoController) {
-                  updatePendingVideo(function (previous) {
-                    return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                      progress: String((progress === null || progress === void 0 ? void 0 : progress.message) || progress || '正在发送视频并开始理解…')
-                    }) : previous;
-                  });
-                }
+          };
+          if (selectedVideo?.file && !useUnifiedChat) {
+                  const videoClient = getVideoClient();
+                  if (!videoClient || typeof videoClient.status !== 'function' || typeof videoClient.analyze !== 'function') {
+                      stopBeforeAttachment('视频接口模块尚未加载，视频尚未上传。');
+                      return;
+                  }
+                  if (typeof composeVideoMessage !== 'function') {
+                      stopBeforeAttachment('视频文字依据模块尚未加载，视频尚未上传。');
+                      return;
+                  }
+                  const videoController = new AbortController();
+                  videoAbortControllerRef.current = videoController;
+                  updatePendingVideo(previous => previous ? { ...previous, phase: 'analyzing', progress: '正在检查视频服务…', error: '' } : previous);
+                  try {
+                      const rawStatus = await Promise.resolve(videoClient.status());
+                      const videoStatus = rawStatus?.video && rawStatus.baseUrl === undefined ? rawStatus.video : rawStatus;
+                      if (!videoStatus?.configured || !String(videoStatus?.model || '').trim()) throw new Error('请先在视频设置中配置 Gemini 视频模型；视频尚未上传。');
+                      if (!videoSessionIsCurrent()) return;
+                      videoResult = await videoClient.analyze(selectedVideo.file, {
+                          question: trimmedInput || '请描述这个视频中发生了什么，并区分画面、声音与推测。',
+                          signal: videoController.signal,
+                          onProgress: progress => {
+                              if (videoSessionIsCurrent() && videoAbortControllerRef.current === videoController) {
+                                  updatePendingVideo(previous => previous ? { ...previous, progress: String(progress?.message || progress || '正在发送视频并开始理解…') } : previous);
+                              }
+                          }
+                      });
+                      if (!videoSessionIsCurrent()) return;
+                      if (!videoResult?.evidence?.trim()) throw new Error('视频服务没有返回可用理解依据，尚未发送聊天消息。');
+                  } catch (videoError) {
+                      if (!videoSessionIsCurrent()) return;
+                      const cancelled = videoController.signal.aborted || videoError?.name === 'AbortError';
+                      const message = cancelled ? '已取消视频理解，尚未发送聊天消息。' : (videoError?.message || '视频理解失败，尚未发送聊天消息。');
+                      updatePendingVideo(previous => previous ? { ...previous, phase: cancelled ? 'cancelled' : 'error', progress: '', error: message } : previous);
+                      stopBeforeAttachment(message);
+                      return;
+                  } finally {
+                      if (videoAbortControllerRef.current === videoController) videoAbortControllerRef.current = null;
+                  }
+          }
+          if (selectedTextAttachment?.file) {
+              if (selectedTextAttachment.phase !== 'ready' || typeof selectedTextAttachment.text !== 'string') {
+                  stopBeforeAttachment(selectedTextAttachment.error || '文本附件尚未准备好，请先点击重试；未发送聊天消息。');
+                  return;
               }
-            });
-          case 81:
-            videoResult = _context88.sent;
-            if (videoSessionIsCurrent()) {
-              _context88.next = 84;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 84:
-            if ((_videoResult = videoResult) !== null && _videoResult !== void 0 && (_videoResult = _videoResult.evidence) !== null && _videoResult !== void 0 && _videoResult.trim()) {
-              _context88.next = 86;
-              break;
-            }
-            throw new Error('视频服务没有返回可用理解依据，尚未发送聊天消息。');
-          case 86:
-            _context88.next = 97;
-            break;
-          case 88:
-            _context88.prev = 88;
-            _context88.t0 = _context88["catch"](70);
-            if (videoSessionIsCurrent()) {
-              _context88.next = 92;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 92:
-            cancelled = videoController.signal.aborted || (_context88.t0 === null || _context88.t0 === void 0 ? void 0 : _context88.t0.name) === 'AbortError';
-            message = cancelled ? '已取消视频理解，尚未发送聊天消息。' : (_context88.t0 === null || _context88.t0 === void 0 ? void 0 : _context88.t0.message) || '视频理解失败，尚未发送聊天消息。';
-            updatePendingVideo(function (previous) {
-              return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                phase: cancelled ? 'cancelled' : 'error',
-                progress: '',
-                error: message
-              }) : previous;
-            });
-            stopBeforeAttachment(message);
-            return _context88.abrupt("return");
-          case 97:
-            _context88.prev = 97;
-            if (videoAbortControllerRef.current === videoController) videoAbortControllerRef.current = null;
-            return _context88.finish(97);
-          case 100:
-            if (!(selectedTextAttachment !== null && selectedTextAttachment !== void 0 && selectedTextAttachment.file)) {
-              _context88.next = 108;
-              break;
-            }
-            if (!(selectedTextAttachment.phase !== 'ready' || typeof selectedTextAttachment.text !== 'string')) {
-              _context88.next = 104;
-              break;
-            }
-            stopBeforeAttachment(selectedTextAttachment.error || '文本附件尚未准备好，请先点击重试；未发送聊天消息。');
-            return _context88.abrupt("return");
-          case 104:
-            if (!(typeof composeTextAttachmentMessage !== 'function')) {
-              _context88.next = 107;
-              break;
-            }
-            stopBeforeAttachment('文本附件模块尚未加载，附件尚未发送。');
-            return _context88.abrupt("return");
-          case 107:
-            textAttachmentResult = selectedTextAttachment;
-          case 108:
-            userMessage = createUserMessage({
+              if (typeof composeTextAttachmentMessage !== 'function') {
+                  stopBeforeAttachment('文本附件模块尚未加载，附件尚未发送。');
+                  return;
+              }
+              textAttachmentResult = selectedTextAttachment;
+          }
+          
+          const userMessage = createUserMessage({
               text: videoResult ? composeVideoMessage(input, videoResult) : textAttachmentResult ? composeTextAttachmentMessage(input, textAttachmentResult) : input,
-              attachments: attachments,
+              attachments,
               timestamp: nowTimestampStr,
               timestampRaw: now.getTime()
-            });
-            if (selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file && useUnifiedChat) {
+          });
+          if (selectedVideo?.file && useUnifiedChat) {
               // Only harmless receipt metadata enters the chat ledger. The File object,
               // base64 payload, and any temporary bytes stay request-local and are
               // released after a successful response (or after an explicit cancel).
               userMessage.video = {
-                name: selectedVideo.name || selectedVideo.file.name || '本地视频',
-                size: Number(selectedVideo.size) || Number(selectedVideo.file.size) || 0,
-                duration: Number.isFinite(Number(selectedVideo.duration)) ? Number(selectedVideo.duration) : null,
-                hasAudio: typeof selectedVideo.hasAudio === 'boolean' ? selectedVideo.hasAudio : null,
-                transport: 'unified'
+                  name: selectedVideo.name || selectedVideo.file.name || '本地视频',
+                  size: Number(selectedVideo.size) || Number(selectedVideo.file.size) || 0,
+                  duration: Number.isFinite(Number(selectedVideo.duration)) ? Number(selectedVideo.duration) : null,
+                  hasAudio: typeof selectedVideo.hasAudio === 'boolean' ? selectedVideo.hasAudio : null,
+                  transport: 'unified'
               };
-            }
-            if (videoResult) releasePendingVideo();
-            if (textAttachmentResult) releasePendingTextAttachment();
-            newHistory = [].concat(_toConsumableArray(messages), [userMessage]);
-            deferChatCommit = Boolean((selectedVideo === null || selectedVideo === void 0 ? void 0 : selectedVideo.file) && useUnifiedChat);
-            streamSnapshot = newHistory; // A unified video turn is transactional: keep the existing chat,
-            // input and attachment visible until the one provider call returns.
-            // Ordinary text/image turns retain the established optimistic path.
-            if (!deferChatCommit) {
-              displayTurn(requestController, newHistory);
-              setInput('');
-              setAttachments([]);
-            }
+          }
+          if (videoResult) releasePendingVideo();
+          if (textAttachmentResult) releasePendingTextAttachment();
+          const newHistory = [...messages, userMessage];
+          const deferChatCommit = Boolean(selectedVideo?.file && useUnifiedChat);
+          let streamSnapshot = newHistory;
+          // A unified video turn is transactional: keep the existing chat,
+          // input and attachment visible until the one provider call returns.
+          // Ordinary text/image turns retain the established optimistic path.
+          if (!deferChatCommit) {
+              displayTurn(requestController, newHistory); setInput(''); setAttachments([]);
+          }
 
-            // 首消息立即同步落盘，不等 useEffect，防止首轮丢失
-            if (!(isFirstMessage && !deferChatCommit)) {
-              _context88.next = 126;
-              break;
-            }
-            _context88.prev = 117;
-            _context88.next = 120;
-            return idbPutSessionSafe({
-              id: activeSessionId,
-              title: titleFromMessages(newHistory),
-              messages: newHistory,
-              timestamp: Date.now(),
-              createdAt: Date.now()
-            });
-          case 120:
-            console.log('[星月舱] 首消息已立即落盘', activeSessionId);
-            _context88.next = 126;
-            break;
-          case 123:
-            _context88.prev = 123;
-            _context88.t1 = _context88["catch"](117);
-            console.error('[星月舱] 首消息落盘失败', _context88.t1);
-          case 126:
-            rememberBody = parseExplicitRememberCommand(trimmedInput);
-            if (!(rememberBody && !(selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file))) {
-              _context88.next = 157;
-              break;
-            }
-            _context88.prev = 128;
-            client = (_window$XingyueAgentC27 = window.XingyueAgentClient) === null || _window$XingyueAgentC27 === void 0 || (_window$XingyueAgentC28 = _window$XingyueAgentC27.createMemoryGovernanceClient) === null || _window$XingyueAgentC28 === void 0 ? void 0 : _window$XingyueAgentC28.call(_window$XingyueAgentC27);
-            if (client) {
-              _context88.next = 132;
-              break;
-            }
-            throw new Error('当前版本没有连接到记忆治理仓');
-          case 132:
-            _context88.next = 134;
-            return client.remember({
-              command: '记住这个',
-              body: rememberBody,
-              sessionId: String(activeSessionId),
-              messageId: String(userMessage.id),
-              title: '柒柒明确要求记住的事实'
-            });
-          case 134:
-            result = _context88.sent;
-            setMemoryGovernance(result.memoryGovernance);
-            localStorage.setItem('xingyue_memory_governance_summary', JSON.stringify({
-              readOnly: !desktopBridgeAvailable,
-              activePayload: result.memoryGovernance.activePayload,
-              counts: result.memoryGovernance.counts,
-              updatedAt: result.memoryGovernance.updatedAt
-            }));
-            receipt = "\u6211\u8BB0\u6210\u4E86\uFF1A".concat(result.saved.body, "\n\n\u6765\u6E90\uFF1A\u5F53\u524D\u7A97\u53E3 ").concat(activeSessionId, " \xB7 \u6D88\u606F ").concat(userMessage.id, "\u3002\u72B6\u6001\uFF1A\u5DF2\u786E\u8BA4\uFF1B\u8C03\u7528\u5C42\u7EA7\uFF1A\u6309\u9700\u68C0\u7D22\u3002");
-            assistantMessage = {
-              role: 'model',
-              content: receipt,
-              reasoningContent: '',
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: 'memory-governance',
-              variants: [{
-                content: receipt,
-                reasoningContent: '',
-                modelName: 'memory-governance',
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            };
-            recordedHistory = [].concat(_toConsumableArray(newHistory), [assistantMessage]);
-            displayTurn(requestController, recordedHistory);
-            completedSession = {
-              id: activeSessionId,
-              title: titleFromMessages(recordedHistory),
-              messages: recordedHistory,
-              timestamp: Date.now(),
-              createdAt: now.getTime()
-            };
-            _context88.next = 144;
-            return idbPutSessionSafe(completedSession);
-          case 144:
-            _context88.next = 146;
-            return resyncAfterRecoveredSessionSave(completedSession);
-          case 146:
-            showToast(result.duplicate ? '这条事实已经记在治理仓中' : '已保存为可追溯的确认记忆');
-            _context88.next = 153;
-            break;
-          case 149:
-            _context88.prev = 149;
-            _context88.t2 = _context88["catch"](128);
-            setError("\u8BB0\u5FC6\u6CA1\u6709\u4FDD\u5B58\uFF1A".concat(_context88.t2.message));
-            showToast("\u8BB0\u5FC6\u6CA1\u6709\u4FDD\u5B58\uFF1A".concat(_context88.t2.message));
-          case 153:
-            _context88.prev = 153;
-            finishWindowTurn(requestController);
-            return _context88.finish(153);
-          case 156:
-            return _context88.abrupt("return");
-          case 157:
-            if (!(!(selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file) && isUnifiedTextChatMode() && (desktopBridgeAvailable || localAgentStatus.state === 'online'))) {
-              _context88.next = 163;
-              break;
-            }
-            _context88.next = 160;
-            return readVideoServiceStatus({
-              timeoutMs: 1200
-            });
-          case 160:
-            unifiedVideoStatus = _context88.sent;
-            useUnifiedChat = Boolean(((_unifiedVideoStatus3 = unifiedVideoStatus) === null || _unifiedVideoStatus3 === void 0 ? void 0 : _unifiedVideoStatus3.configured) && String(((_unifiedVideoStatus4 = unifiedVideoStatus) === null || _unifiedVideoStatus4 === void 0 ? void 0 : _unifiedVideoStatus4.model) || '').trim());
-            if (!useUnifiedChat && localAgentStatus.state !== 'online' && !desktopBridgeAvailable) {
-              showToast('统一模型主机暂时离线，普通聊天继续使用原聊天配置');
-            } else if (!useUnifiedChat && unifiedVideoStatus) {
-              showToast('统一视频模型未配置，普通聊天继续使用原聊天配置');
-            }
-          case 163:
-            if (!(!useUnifiedChat && !config.apiKey)) {
-              _context88.next = 169;
-              break;
-            }
-            finishWindowTurn(requestController);
-            setSettingsOpen(true);
-            setActiveTab('general');
-            setError('请先配置 API Key');
-            return _context88.abrupt("return");
-          case 169:
-            if (!(!useUnifiedChat && !((_config$baseUrl3 = config.baseUrl) !== null && _config$baseUrl3 !== void 0 && _config$baseUrl3.trim()))) {
-              _context88.next = 175;
-              break;
-            }
-            finishWindowTurn(requestController);
-            setSettingsOpen(true);
-            setActiveTab('general');
-            setError('请先配置 API Base URL');
-            return _context88.abrupt("return");
-          case 175:
-            if (!(!useUnifiedChat && !((_config$model2 = config.model) !== null && _config$model2 !== void 0 && _config$model2.trim()))) {
-              _context88.next = 181;
-              break;
-            }
-            finishWindowTurn(requestController);
-            setSettingsOpen(true);
-            setActiveTab('general');
-            setError('请先配置模型');
-            return _context88.abrupt("return");
-          case 181:
-            if (!(useUnifiedChat && selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file)) {
-              _context88.next = 256;
-              break;
-            }
-            markUnifiedVideoFailure = function markUnifiedVideoFailure(message) {
-              if (selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file) {
-                updatePendingVideo(function (previous) {
-                  return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                    phase: message.includes('取消') ? 'cancelled' : 'error',
-                    progress: '',
-                    error: message
-                  }) : previous;
-                });
-              }
-            };
-            _context88.prev = 183;
-            _context88.next = 186;
-            return generatePayload(newHistory, false);
-          case 186:
-            generated = _context88.sent;
-            sourceMessages = Array.isArray(generated === null || generated === void 0 || (_generated$payload = generated.payload) === null || _generated$payload === void 0 ? void 0 : _generated$payload.messages) ? generated.payload.messages : [];
-            latestUserIndex = -1;
-            for (index = 0; index < sourceMessages.length; index += 1) {
-              if (((_sourceMessages$index = sourceMessages[index]) === null || _sourceMessages$index === void 0 ? void 0 : _sourceMessages$index.role) === 'user') latestUserIndex = index;
-            }
-            latestApiMessage = latestUserIndex >= 0 ? sourceMessages[latestUserIndex] : null;
-            latestContent = latestApiMessage === null || latestApiMessage === void 0 ? void 0 : latestApiMessage.content;
-            latestText = Array.isArray(latestContent) ? latestContent.filter(function (part) {
-              return (part === null || part === void 0 ? void 0 : part.type) === 'text';
-            }).map(function (part) {
-              return String(part.text || '');
-            }).join('\n') : String(latestContent !== null && latestContent !== void 0 ? latestContent : '');
-            unifiedText = latestText.trim() || trimmedInput || (selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file ? '请描述这个视频中发生了什么，并区分画面、声音与不确定之处。' : ''); // Keep the current user message in `payload.messages` so its
-            // image_url data URLs remain in the provider's OpenAI-compatible
-            // context. The question is repeated as `question` only as the
-            // server-side compatibility field; the provider de-duplicates it.
-            unifiedHistory = sourceMessages;
-            requestId = "unified-".concat(String(activeSessionId), "-").concat(Date.now());
-            selectedVideoForRequest = selectedVideo !== null && selectedVideo !== void 0 && selectedVideo.file ? selectedVideo : null;
-            if (selectedVideoForRequest) {
-              updatePendingVideo(function (previous) {
-                return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                  phase: 'analyzing',
-                  progress: '正在把原视频和问题交给统一模型…',
-                  error: ''
-                }) : previous;
-              });
-              // stopPendingVideoAnalysis() uses this same controller, so the
-              // visible“停止”button cancels encoding, upload and provider work.
-              videoAbortControllerRef.current = requestController;
-            }
-            _context88.next = 200;
-            return getUnifiedClient().chat({
-              messages: unifiedHistory,
-              text: unifiedText,
-              // Video and image attachments are mutually exclusive in
-              // this send path. Older image turns remain in
-              // `unifiedHistory`; no second attachment payload is needed
-              // for the original-video request.
-              images: [],
-              video: selectedVideoForRequest,
-              // A video turn is deliberately a single provider call;
-              // frontend tool continuation would require re-uploading
-              // the original bytes. Ordinary turns below keep tools via
-              // the existing formal tool loop.
-              tools: undefined,
-              toolChoice: undefined,
-              options: {
-                temperature: generated === null || generated === void 0 || (_generated$payload2 = generated.payload) === null || _generated$payload2 === void 0 ? void 0 : _generated$payload2.temperature,
-                frequencyPenalty: generated === null || generated === void 0 || (_generated$payload3 = generated.payload) === null || _generated$payload3 === void 0 ? void 0 : _generated$payload3.frequency_penalty,
-                frequency_penalty: generated === null || generated === void 0 || (_generated$payload4 = generated.payload) === null || _generated$payload4 === void 0 ? void 0 : _generated$payload4.frequency_penalty,
-                stream: false
-              },
-              requestId: requestId,
-              signal: requestController.signal,
-              onProgress: function onProgress(progress) {
-                if (!selectedVideoForRequest) return;
-                updatePendingVideo(function (previous) {
-                  return previous ? _objectSpread(_objectSpread({}, previous), {}, {
-                    phase: 'analyzing',
-                    progress: String((progress === null || progress === void 0 ? void 0 : progress.message) || progress || '正在等待统一模型读取视频…')
-                  }) : previous;
-                });
-              }
-            });
-          case 200:
-            unifiedResult = _context88.sent;
-            if (videoSessionIsCurrent()) {
-              _context88.next = 203;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 203:
-            aiText = String((unifiedResult === null || unifiedResult === void 0 ? void 0 : unifiedResult.content) || '').trim();
-            reasoningText = String((unifiedResult === null || unifiedResult === void 0 ? void 0 : unifiedResult.reasoningContent) || '').trim();
-            thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
-            if (thinkMatch) {
-              reasoningText = thinkMatch[1].trim() + (reasoningText ? "\n".concat(reasoningText) : '');
-              aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            if (!aiText && !reasoningText) aiText = '无回复';
-            _context88.prev = 208;
-            _context88.next = 211;
-            return finalizeAssistantText(aiText, {
-              sessionId: activeSessionId,
-              messageCount: newHistory.length + 1,
-              request: {
-                payload: generated.payload,
-                url: getUnifiedClient().chatPath || '/api/chat/completions',
-                headers: {},
-                signal: requestController.signal
-              }
-            });
-          case 211:
-            aiText = _context88.sent;
-            _context88.next = 217;
-            break;
-          case 214:
-            _context88.prev = 214;
-            _context88.t3 = _context88["catch"](208);
-            // A post-response memory/diary hook must not turn a completed
-            // billable answer into a retryable request.
-            console.warn('[星月舱] 统一模型回复后处理失败，保留原正文', _context88.t3);
-          case 217:
-            unifiedModel = String((unifiedResult === null || unifiedResult === void 0 ? void 0 : unifiedResult.model) || ((_unifiedVideoStatus5 = unifiedVideoStatus) === null || _unifiedVideoStatus5 === void 0 ? void 0 : _unifiedVideoStatus5.model) || '统一模型');
-            _assistantMessage = _objectSpread({
-              role: 'model',
-              content: aiText,
-              reasoningContent: reasoningText,
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: unifiedModel,
-              variants: [{
-                content: aiText,
-                reasoningContent: reasoningText,
-                modelName: unifiedModel,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }, Number.isFinite(Number(unifiedResult === null || unifiedResult === void 0 ? void 0 : unifiedResult.turnCalls)) ? {
-              turnCalls: Number(unifiedResult.turnCalls)
-            } : {});
-            finalMsgs = [].concat(_toConsumableArray(newHistory), [_assistantMessage]);
-            displayTurn(requestController, finalMsgs);
-            setInput('');
-            setAttachments([]);
-            setActiveToolCalls([]);
-            if (selectedVideoForRequest) releasePendingVideo();
-            cancelPendingTurnSave(requestController);
-            _context88.prev = 226;
-            existingSession = historySessionsRef.current.find(function (session) {
-              return String(session === null || session === void 0 ? void 0 : session.id) === String(activeSessionId);
-            }) || null;
-            existingTitle = existingSession !== null && existingSession !== void 0 && existingSession.title && existingSession.title !== '新对话' ? existingSession.title : '';
-            _completedSession = {
-              id: activeSessionId,
-              // A direct video first turn must not call the legacy
-              // title-generation model. Preserve an existing window
-              // title/creation time; otherwise derive both locally.
-              title: existingTitle || titleFromMessages(finalMsgs) || '新对话',
-              messages: finalMsgs,
-              timestamp: Date.now(),
-              createdAt: (existingSession === null || existingSession === void 0 ? void 0 : existingSession.createdAt) || now.getTime()
-            };
-            _context88.next = 232;
-            return idbPutSessionSafe(_completedSession);
-          case 232:
-            _context88.next = 234;
-            return resyncAfterRecoveredSessionSave(_completedSession);
-          case 234:
-            _context88.next = 239;
-            break;
-          case 236:
-            _context88.prev = 236;
-            _context88.t4 = _context88["catch"](226);
-            console.error('[星月舱] 统一模型回复落盘失败，已保留当前界面内容', _context88.t4);
-          case 239:
-            // Unified video uses the local title above even for the first
-            // message; never send a second old-model title request.
-            showToast(selectedVideoForRequest ? '已用统一模型直读原片并回复' : '已用统一模型回复');
-            _context88.next = 251;
-            break;
-          case 242:
-            _context88.prev = 242;
-            _context88.t5 = _context88["catch"](183);
-            if (videoSessionIsCurrent()) {
-              _context88.next = 246;
-              break;
-            }
-            return _context88.abrupt("return");
-          case 246:
-            _cancelled = isAbortError(_context88.t5) || requestController.signal.aborted;
-            _message = _cancelled ? '已取消统一模型请求，尚未发送聊天消息。可点击重试。' : (_context88.t5 === null || _context88.t5 === void 0 ? void 0 : _context88.t5.message) || '统一模型请求失败，尚未发送聊天消息。可点击重试。';
-            markUnifiedVideoFailure(_message);
-            setError(_message);
-            showToast(_message);
-          case 251:
-            _context88.prev = 251;
-            if (videoAbortControllerRef.current === requestController) videoAbortControllerRef.current = null;
-            if (chatAbortControllerRef.current === requestController) {
-              finishWindowTurn(requestController);
-              setActiveToolCalls([]);
-            }
-            return _context88.finish(251);
-          case 255:
-            return _context88.abrupt("return");
-          case 256:
-            requestChatForTurn = useUnifiedChat ? getUnifiedRequest() : requestChat;
-            if (!(typeof requestChatForTurn !== 'function')) {
-              _context88.next = 262;
-              break;
-            }
-            finishWindowTurn(requestController);
-            setError('统一模型请求模块尚未加载');
-            showToast('统一模型请求模块尚未加载，尚未发送聊天消息。');
-            return _context88.abrupt("return");
-          case 262:
-            // The existing formal tool loop is non-streaming by design. The
-            // unified adapter returns the same OpenAI message/tool_call shape;
-            // forcing this local turn to JSON keeps tool continuations intact
-            // without changing the saved main-chat stream preference.
-            turnStreamOutput = useUnifiedChat ? false : config.streamOutput;
-            turnModelName = useUnifiedChat ? ((_unifiedVideoStatus6 = unifiedVideoStatus) === null || _unifiedVideoStatus6 === void 0 ? void 0 : _unifiedVideoStatus6.model) || '统一模型' : config.model;
-            streamSyncGuard = null;
-            _context88.prev = 265;
-            _context88.next = 268;
-            return generatePayload(newHistory, false);
-          case 268:
-            _yield$generatePayloa3 = _context88.sent;
-            url = _yield$generatePayloa3.url;
-            headers = _yield$generatePayloa3.headers;
-            payload = _yield$generatePayloa3.payload;
-            endpointUrl = url;
-            streamSyncGuard = turnStreamOutput ? beginStreamSyncGuard(activeSessionId) : null;
+          // 首消息立即同步落盘，不等 useEffect，防止首轮丢失
+          if (isFirstMessage && !deferChatCommit) {
+              try {
+                  await idbPutSessionSafe({
+                      id: activeSessionId,
+                      title: titleFromMessages(newHistory),
+                      messages: newHistory,
+                      timestamp: Date.now(),
+                      createdAt: a4KnownWindowCreationTime(activeSessionId)
+                  });
+                  console.log('[星月舱] 首消息已立即落盘', activeSessionId);
+              } catch (e) { console.error('[星月舱] 首消息落盘失败', e); }
+          }
 
-            // ★ v8.0 Tool Use 循环（非流式）
-            // 如果模型返回 tool_use，执行工具 → 喂回结果 → 再次请求，直到模型返回纯文本
-            console.log('[星月舱 Tool Use] 检查入口条件:', 'stream:', turnStreamOutput, 'apiType:', config.apiType, 'hasTools:', !!payload.tools, 'toolCount:', (_payload$tools = payload.tools) === null || _payload$tools === void 0 ? void 0 : _payload$tools.length, 'unified:', useUnifiedChat);
-            if (!(!turnStreamOutput && payload.tools)) {
-              _context88.next = 332;
-              break;
-            }
-            console.log('[星月舱 Tool Use] ✅ 进入 tool use 循环分支');
-            conversationMessages = _toConsumableArray(payload.messages);
-            _aiText3 = '';
-            _reasoningText3 = '';
-            toolCallLog = []; // 记录工具调用过程，用于 UI 展示
-            historyTurn = createHistoryTurn();
-            webResearch = createWebResearchState(conversationMessages);
-            initialWebRequest = initialPublicWebToolRequest(conversationMessages);
-            browserClickRequest = currentBrowserClickRequest(conversationMessages);
-            requireChromeBridgeRead = !currentFileAccessRequest(conversationMessages) && currentChromeBridgeReadRequirement(conversationMessages);
-            requireNaturalBrowserAction = !requireChromeBridgeRead && currentBrowserNaturalActionRequirement(conversationMessages);
-            requireBrowserElements = !requireChromeBridgeRead && (currentBrowserElementsRequirement(conversationMessages) || requireNaturalBrowserAction);
-            requireCurrentBrowserRead = !requireChromeBridgeRead && !requireBrowserElements && currentBrowserReadRequirement(conversationMessages);
-            naturalActionRecoveryAttempted = false;
-            maxRounds = 7; // 自然页面动作可能需要打开、等待、重识别、点击和读取；仍保留安全上限
-            retrievalPlan = buildMemoryRetrievalPlan(conversationMessages);
-            if (retrievalPlan.requiresHost && !retrievalPlan.hostOnline) {
-              _aiText3 = hostRequiredReply(retrievalPlan);
-              maxRounds = 0;
-            }
-            _loop6 = /*#__PURE__*/_regeneratorRuntime().mark(function _loop6(round) {
-              var _data$choices4, _data$choices5, _currentFileWriteRequ3;
-              var currentPayload, finalHistory, data, resp, parsedMessage, messageObj, finishReason, effectiveToolCalls, hasHistoryToolCall, historyToolAlreadyUsed, historyToolName, historyToolArgs, automaticNaturalRequest, automaticCodexRequest, automaticFileRequest, explicitFileWrite, assistantMsg, _iterator14, _step14, _loop8, _loop7, researchPass;
-              return _regeneratorRuntime().wrap(function _loop6$(_context86) {
-                while (1) switch (_context86.prev = _context86.next) {
-                  case 0:
-                    currentPayload = _objectSpread(_objectSpread({}, payload), {}, {
-                      messages: conversationMessages,
-                      stream: false
-                    });
-                    finalHistory = historyTurn.active() && (historyTurn.exhausted() || round >= 4);
-                    if (finalHistory) {
-                      delete currentPayload.tools;
-                      delete currentPayload.tool_choice;
-                      currentPayload.messages = [].concat(_toConsumableArray(conversationMessages), [{
-                        role: 'system',
-                        content: historyFinalInstruction
-                      }]);
-                    }
-                    _context86.prev = 3;
-                    _context86.next = 6;
-                    return requestChatForTurn({
-                      url: endpointUrl,
-                      headers: headers,
-                      payload: currentPayload,
-                      signal: requestController.signal
-                    });
-                  case 6:
-                    resp = _context86.sent;
-                    _context86.next = 9;
-                    return resp.json();
-                  case 9:
-                    data = _context86.sent;
-                    _context86.next = 18;
-                    break;
-                  case 12:
-                    _context86.prev = 12;
-                    _context86.t0 = _context86["catch"](3);
-                    if (historyTurn.active()) {
-                      _context86.next = 16;
-                      break;
-                    }
-                    throw _context86.t0;
-                  case 16:
-                    _aiText3 = '历史查询后的模型回答未完成，已保留本轮查阅来源，可展开核对。没有把未完成的回答当作成功。';
-                    return _context86.abrupt("return", 0);
-                  case 18:
-                    console.log('[星月舱 Tool Use] Round', round, 'API返回:', JSON.stringify((_data$choices4 = data.choices) === null || _data$choices4 === void 0 || (_data$choices4 = _data$choices4[0]) === null || _data$choices4 === void 0 ? void 0 : _data$choices4.finish_reason), 'tool_calls:', JSON.stringify(((_data$choices5 = data.choices) === null || _data$choices5 === void 0 || (_data$choices5 = _data$choices5[0]) === null || _data$choices5 === void 0 || (_data$choices5 = _data$choices5.message) === null || _data$choices5 === void 0 ? void 0 : _data$choices5.tool_calls) || 'none'));
-                    parsedMessage = readChatMessage(data);
-                    messageObj = parsedMessage.message;
-                    finishReason = parsedMessage.finishReason;
-                    if (messageObj) {
-                      _context86.next = 24;
-                      break;
-                    }
-                    throw new Error('API 返回空消息');
-                  case 24:
-                    // 收集文本部分（可能在工具调用前就有一些文本）
-                    if (messageObj.content) _aiText3 += messageObj.content;
-                    if (messageObj.reasoning_content) _reasoningText3 += messageObj.reasoning_content;
-                    if (!finalHistory) {
-                      _context86.next = 29;
-                      break;
-                    }
-                    _aiText3 = stripStreamingToolTags(stripHiddenReasoningForHostTags(messageObj.content || '')) || '本轮已取得查询结果，但模型没有生成可显示的回答；可展开查阅来源核对。';
-                    return _context86.abrupt("return", 0);
-                  case 29:
-                    effectiveToolCalls = Array.isArray(messageObj.tool_calls) ? _toConsumableArray(messageObj.tool_calls) : [];
-                    if ((retrievalPlan.forceCuratedSearch || retrievalPlan.forceEvidenceSearch) && retrievalPlan.hostOnline && !retrievalPlan.explicitCloud) {
-                      // 主机历史意图禁止模型把查询降级为云书房；电脑聊天档案/GPT 导出
-                      // 还会在下方用 plan 强制补齐正确 sourceIds。
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function;
-                        return ((_call$function = call["function"]) === null || _call$function === void 0 ? void 0 : _call$function.name) !== 'vault_read';
-                      });
-                      hasHistoryToolCall = effectiveToolCalls.some(function (call) {
-                        var _call$function2;
-                        return ['memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read', 'memory_sources'].includes((_call$function2 = call["function"]) === null || _call$function2 === void 0 ? void 0 : _call$function2.name);
-                      });
-                      historyToolAlreadyUsed = toolCallLog.some(function (item) {
-                        return ['memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read', 'memory_sources'].includes(item.name);
-                      });
-                      if (!hasHistoryToolCall && !historyToolAlreadyUsed) {
-                        historyToolName = retrievalPlan.forceEvidenceSearch ? 'memory_evidence_search' : 'memory_search';
-                        historyToolArgs = retrievalPlan.forceEvidenceSearch ? historySourceExtras(retrievalPlan, {
-                          query: retrievalPlan.query,
-                          limit: 4
-                        }) : {
-                          query: retrievalPlan.query
-                        };
-                        effectiveToolCalls.unshift({
-                          id: "auto-history-".concat(Date.now(), "-").concat(round),
-                          type: 'function',
-                          "function": {
-                            name: historyToolName,
-                            arguments: JSON.stringify(historyToolArgs)
-                          }
-                        });
+          if (rememberBody && !selectedVideo?.file) {
+              try {
+                  const client = window.XingyueAgentClient?.createMemoryGovernanceClient?.();
+                  if (!client) throw new Error('当前版本没有连接到记忆治理仓');
+                  const result = await client.remember({
+                      command: '记住这个',
+                      body: rememberBody,
+                      sessionId: String(activeSessionId),
+                      messageId: String(userMessage.id),
+                      title: '柒柒明确要求记住的事实'
+                  });
+                  setMemoryGovernance(result.memoryGovernance);
+                  localStorage.setItem('xingyue_memory_governance_summary', JSON.stringify({
+                      readOnly: !desktopBridgeAvailable,
+                      activePayload: result.memoryGovernance.activePayload,
+                      counts: result.memoryGovernance.counts,
+                      updatedAt: result.memoryGovernance.updatedAt
+                  }));
+                  const receipt = `我记成了：${result.saved.body}\n\n来源：当前窗口 ${activeSessionId} · 消息 ${userMessage.id}。状态：已确认；调用层级：按需检索。`;
+                  const assistantMessage = {
+                      role: 'model', content: receipt, reasoningContent: '', timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: 'memory-governance',
+                      variants: [{ content: receipt, reasoningContent: '', modelName: 'memory-governance', timestamp: getTimestamp() }], currentVariantIndex: 0
+                  };
+                  const recordedHistory = [...newHistory, assistantMessage];
+                  displayTurn(requestController, recordedHistory);
+                  const completedSession = {
+                      id: activeSessionId,
+                      title: titleFromMessages(recordedHistory),
+                      messages: recordedHistory,
+                      timestamp: Date.now(),
+                      createdAt: a4KnownWindowCreationTime(activeSessionId)
+                  };
+                  await idbPutSessionSafe(completedSession);
+                  await resyncAfterRecoveredSessionSave(completedSession);
+                  showToast(result.duplicate ? '这条事实已经记在治理仓中' : '已保存为可追溯的确认记忆');
+              } catch (rememberError) {
+                  setError(`记忆没有保存：${rememberError.message}`);
+                  showToast(`记忆没有保存：${rememberError.message}`);
+              } finally {
+                  finishWindowTurn(requestController);
+              }
+              return;
+          }
+
+          // 仅在用户明确选择“文字和视频统一”时，普通文字/图片才进入
+          // 统一端点；视频直读始终是单次原片请求。视频分支不复用旧的
+          // 请求/工具循环，也不在失败时悄悄切回旧 API，避免重复计费。
+          if (useUnifiedChat && selectedVideo?.file) {
+              const markUnifiedVideoFailure = message => {
+                  if (selectedVideo?.file) {
+                      updatePendingVideo(previous => previous ? {
+                          ...previous,
+                          phase: message.includes('取消') ? 'cancelled' : 'error',
+                          progress: '',
+                          error: message
+                      } : previous);
+                  }
+              };
+              try {
+                  const generated = await generatePayload(newHistory, false);
+                  const sourceMessages = Array.isArray(generated?.payload?.messages) ? generated.payload.messages : [];
+                  let latestUserIndex = -1;
+                  for (let index = 0; index < sourceMessages.length; index += 1) {
+                      if (sourceMessages[index]?.role === 'user') latestUserIndex = index;
+                  }
+                  const latestApiMessage = latestUserIndex >= 0 ? sourceMessages[latestUserIndex] : null;
+                  const latestContent = latestApiMessage?.content;
+                  const latestText = Array.isArray(latestContent)
+                      ? latestContent.filter(part => part?.type === 'text').map(part => String(part.text || '')).join('\n')
+                      : String(latestContent ?? '');
+                  const unifiedText = latestText.trim() || trimmedInput || (selectedVideo?.file ? '请描述这个视频中发生了什么，并区分画面、声音与不确定之处。' : '');
+                  // Keep the current user message in `payload.messages` so its
+                  // image_url data URLs remain in the provider's OpenAI-compatible
+                  // context. The question is repeated as `question` only as the
+                  // server-side compatibility field; the provider de-duplicates it.
+                  const unifiedHistory = sourceMessages;
+                  const requestId = `unified-${String(activeSessionId)}-${Date.now()}`;
+                  const selectedVideoForRequest = selectedVideo?.file ? selectedVideo : null;
+                  if (selectedVideoForRequest) {
+                      updatePendingVideo(previous => previous ? {
+                          ...previous,
+                          phase: 'analyzing',
+                          progress: '正在把原视频和问题交给统一模型…',
+                          error: ''
+                      } : previous);
+                      // stopPendingVideoAnalysis() uses this same controller, so the
+                      // visible“停止”button cancels encoding, upload and provider work.
+                      videoAbortControllerRef.current = requestController;
+                  }
+                  const unifiedResult = await route.client.chat({
+                      messages: unifiedHistory,
+                      text: unifiedText,
+                      // Video and image attachments are mutually exclusive in
+                      // this send path. Older image turns remain in
+                      // `unifiedHistory`; no second attachment payload is needed
+                      // for the original-video request.
+                      images: [],
+                      video: selectedVideoForRequest,
+                      // A video turn is deliberately a single provider call;
+                      // frontend tool continuation would require re-uploading
+                      // the original bytes. Ordinary turns below keep tools via
+                      // the existing formal tool loop.
+                      tools: undefined,
+                      toolChoice: undefined,
+                      options: {
+                          temperature: generated?.payload?.temperature,
+                          frequencyPenalty: generated?.payload?.frequency_penalty,
+                          frequency_penalty: generated?.payload?.frequency_penalty,
+                          stream: false
+                      },
+                      requestId,
+                      signal: requestController.signal,
+                      onProgress: progress => {
+                          if (!selectedVideoForRequest || !videoSessionIsCurrent() || !a5OwnsTurn(requestController)) return;
+                          updatePendingVideo(previous => previous ? {
+                              ...previous,
+                              phase: 'analyzing',
+                              progress: String(progress?.message || progress || '正在等待统一模型读取视频…')
+                          } : previous);
                       }
-                    }
-                    if (initialWebRequest && !toolCallLog.some(function (item) {
-                      return item.name === initialWebRequest.name;
-                    }) && !effectiveToolCalls.some(function (call) {
-                      var _call$function3;
-                      return ((_call$function3 = call["function"]) === null || _call$function3 === void 0 ? void 0 : _call$function3.name) === initialWebRequest.name;
-                    })) {
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function4;
-                        return !['memory_sources', 'memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read'].includes((_call$function4 = call["function"]) === null || _call$function4 === void 0 ? void 0 : _call$function4.name);
-                      });
-                      effectiveToolCalls.push({
-                        id: "auto-web-start-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: initialWebRequest.name,
-                          arguments: JSON.stringify(initialWebRequest.args)
-                        }
-                      });
-                    }
-                    if (browserClickRequest && !toolCallLog.some(function (item) {
-                      return item.name === 'browser_click';
-                    }) && !effectiveToolCalls.some(function (call) {
-                      var _call$function5;
-                      return ((_call$function5 = call["function"]) === null || _call$function5 === void 0 ? void 0 : _call$function5.name) === 'browser_click';
-                    })) {
-                      effectiveToolCalls.push({
-                        id: "auto-browser-click-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: 'browser_click',
-                          arguments: JSON.stringify(browserClickRequest.args)
-                        }
-                      });
-                    }
-                    if (requireCurrentBrowserRead && !toolCallLog.some(function (item) {
-                      return item.name === 'browser_read';
-                    }) && !effectiveToolCalls.some(function (call) {
-                      var _call$function6;
-                      return ((_call$function6 = call["function"]) === null || _call$function6 === void 0 ? void 0 : _call$function6.name) === 'browser_read';
-                    })) {
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function7;
-                        return ((_call$function7 = call["function"]) === null || _call$function7 === void 0 ? void 0 : _call$function7.name) !== 'browser_session';
-                      });
-                      effectiveToolCalls.push({
-                        id: "auto-browser-read-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: 'browser_read',
-                          arguments: JSON.stringify({
-                            maxChars: 14000
-                          })
-                        }
-                      });
-                    }
-                    if (requireBrowserElements && !toolCallLog.some(function (item) {
-                      return item.name === 'browser_elements';
-                    }) && !effectiveToolCalls.some(function (call) {
-                      var _call$function8;
-                      return ((_call$function8 = call["function"]) === null || _call$function8 === void 0 ? void 0 : _call$function8.name) === 'browser_elements';
-                    })) {
-                      effectiveToolCalls.push({
-                        id: "auto-browser-elements-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: 'browser_elements',
-                          arguments: JSON.stringify({
-                            limit: 80
-                          })
-                        }
-                      });
-                    }
-                    if (requireChromeBridgeRead && !toolCallLog.some(function (item) {
-                      return item.name === 'chrome_read_authorized_tab';
-                    }) && !effectiveToolCalls.some(function (call) {
-                      var _call$function9;
-                      return ((_call$function9 = call["function"]) === null || _call$function9 === void 0 ? void 0 : _call$function9.name) === 'chrome_read_authorized_tab';
-                    })) {
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function10;
-                        return ((_call$function10 = call["function"]) === null || _call$function10 === void 0 ? void 0 : _call$function10.name) !== 'browser_session';
-                      });
-                      effectiveToolCalls.push({
-                        id: "auto-chrome-read-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: 'chrome_read_authorized_tab',
-                          arguments: '{}'
-                        }
-                      });
-                    }
-                    automaticNaturalRequest = naturalBrowserNextRequest(conversationMessages, toolCallLog);
-                    if (automaticNaturalRequest && !effectiveToolCalls.some(function (call) {
-                      var _call$function11;
-                      return ((_call$function11 = call["function"]) === null || _call$function11 === void 0 ? void 0 : _call$function11.name) === automaticNaturalRequest.name;
-                    })) {
-                      effectiveToolCalls.unshift({
-                        id: "auto-browser-natural-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: automaticNaturalRequest.name,
-                          arguments: JSON.stringify(automaticNaturalRequest.args)
-                        }
-                      });
-                    }
-                    automaticCodexRequest = automaticCodexNextRequest(conversationMessages, toolCallLog);
-                    if (automaticCodexRequest) {
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function12;
-                        return !['file_scopes', 'file_list', 'file_stat', 'file_search', 'file_read', 'file_write_preview', 'codex_delegate'].includes((_call$function12 = call["function"]) === null || _call$function12 === void 0 ? void 0 : _call$function12.name);
-                      });
-                      effectiveToolCalls.unshift({
-                        id: "auto-codex-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: automaticCodexRequest.name,
-                          arguments: JSON.stringify(automaticCodexRequest.args)
-                        }
-                      });
-                    }
-                    automaticFileRequest = automaticFileNextRequest(conversationMessages, toolCallLog);
-                    explicitFileWrite = Boolean((_currentFileWriteRequ3 = currentFileWriteRequirement(conversationMessages)) === null || _currentFileWriteRequ3 === void 0 ? void 0 : _currentFileWriteRequ3.explicitContent);
-                    if (explicitFileWrite) {
-                      effectiveToolCalls = excludeModelFileToolsForExplicitWrite(effectiveToolCalls, conversationMessages, function (call) {
-                        var _call$function13;
-                        return (_call$function13 = call["function"]) === null || _call$function13 === void 0 ? void 0 : _call$function13.name;
-                      });
-                    } else if ((automaticFileRequest === null || automaticFileRequest === void 0 ? void 0 : automaticFileRequest.name) === 'file_write_preview') {
-                      effectiveToolCalls = effectiveToolCalls.filter(function (call) {
-                        var _call$function14;
-                        return !['file_scopes', 'file_list', 'file_stat', 'file_search', 'file_read'].includes((_call$function14 = call["function"]) === null || _call$function14 === void 0 ? void 0 : _call$function14.name);
-                      });
-                    }
-                    if (automaticFileRequest && (explicitFileWrite || !effectiveToolCalls.some(function (call) {
-                      var _call$function15;
-                      return ((_call$function15 = call["function"]) === null || _call$function15 === void 0 ? void 0 : _call$function15.name) === automaticFileRequest.name;
-                    }))) {
-                      effectiveToolCalls.unshift({
-                        id: "auto-file-".concat(Date.now(), "-").concat(round),
-                        type: 'function',
-                        "function": {
-                          name: automaticFileRequest.name,
-                          arguments: JSON.stringify(automaticFileRequest.args)
-                        }
-                      });
-                    }
-                    if (effectiveToolCalls.some(function (call) {
-                      var _call$function16;
-                      return ['file_list', 'file_stat', 'file_search', 'file_read', 'file_write_preview', 'codex_delegate', 'web_search', 'web_read', 'browser_read', 'browser_elements', 'browser_click', 'chrome_read_authorized_tab'].includes((_call$function16 = call["function"]) === null || _call$function16 === void 0 ? void 0 : _call$function16.name);
-                    })) {
-                      // 网页证据尚未返回前的模型正文只是草稿，不能和查证后的回答拼在一起。
-                      _aiText3 = '';
-                    }
+                  });
+                  // A window/session switch may have happened while the host
+                  // was reading the file. Never commit a late answer into the
+                  // newly active window or release its pending attachment.
+                  if (!videoSessionIsCurrent()) return;
 
-                    // 检查是否有工具调用
-                    if (!(finishReason === 'tool_calls' || effectiveToolCalls.length > 0)) {
-                      _context86.next = 75;
-                      break;
-                    }
-                    // 把 assistant 的带 tool_calls 的消息加入对话历史
-                    // ★ DeepSeek thinking 模式要求 reasoning_content 也回传
-                    assistantMsg = {
-                      role: 'assistant',
-                      content: messageObj.content || null,
-                      tool_calls: effectiveToolCalls
-                    };
-                    if (messageObj.reasoning_content) {
-                      assistantMsg.reasoning_content = messageObj.reasoning_content;
-                    }
-                    conversationMessages.push(assistantMsg);
-
-                    // 逐个执行工具调用
-                    _iterator14 = _createForOfIteratorHelper(effectiveToolCalls);
-                    _context86.prev = 50;
-                    _loop8 = /*#__PURE__*/_regeneratorRuntime().mark(function _loop8() {
-                      var _tc$function, _tc$function2;
-                      var tc, toolName, toolArgs, rawArgStr, toolLabel, result, presented;
-                      return _regeneratorRuntime().wrap(function _loop8$(_context83) {
-                        while (1) switch (_context83.prev = _context83.next) {
-                          case 0:
-                            tc = _step14.value;
-                            toolName = (_tc$function = tc["function"]) === null || _tc$function === void 0 ? void 0 : _tc$function.name;
-                            toolArgs = {};
-                            rawArgStr = ((_tc$function2 = tc["function"]) === null || _tc$function2 === void 0 ? void 0 : _tc$function2.arguments) || '{}';
-                            try {
-                              toolArgs = JSON.parse(rawArgStr);
-                            } catch (e) {
-                              console.error('[星月舱 Tool Use] ⚠️ arguments JSON 解析失败:', rawArgStr);
-                              toolArgs = {};
-                            }
-                            toolArgs = prepareHistoryToolArgs(toolName, toolArgs, conversationMessages, retrievalPlan);
-                            console.log("[\u661F\u6708\u8231 Tool Use] \uD83D\uDEE0\uFE0F ".concat(toolName), 'rawArgs:', rawArgStr, 'parsed:', toolArgs);
-
-                            // ★ v8.3.3 参数容错：模型可能用 shelf_type 而非 shelf
-                            if (toolName === 'vault_write' || toolName === 'vault_read') {
-                              if (!toolArgs.shelf && toolArgs.shelf_type) toolArgs.shelf = toolArgs.shelf_type;
-                              if (!toolArgs.shelf && toolArgs.shelfType) toolArgs.shelf = toolArgs.shelfType;
-                            }
-
-                            // 更新 UI 状态——"辰正在..."
-                            toolLabel = toolName === 'vault_read' ? "\uD83D\uDCD6 \u6B63\u5728\u67E5\u9605".concat(toolArgs.shelf ? '「' + toolArgs.shelf + '」书架' : '云端书房', "...") : toolName === 'vault_write' ? "\uD83D\uDCEE \u6B63\u5728\u5199\u5165".concat(toolArgs.shelf ? '「' + toolArgs.shelf + '」' : '', "\u4E66\u67B6...") : toolName === 'file_scopes' ? '📁 正在核对已授权文件夹...' : toolName === 'file_list' ? '📂 正在浏览授权目录...' : toolName === 'file_stat' ? '📄 正在查看文件信息...' : toolName === 'file_search' ? '🔎 正在授权文件中搜索...' : toolName === 'file_read' ? '📖 正在读取授权文件...' : toolName === 'file_write_preview' ? '✍️ 正在准备文件写入预览...' : toolName === 'codex_delegate' ? '🧑‍💻 正在委托 Codex 工作室...' : toolName === 'memory_sources' ? '🗂️ 正在核对已登记的记忆资料范围...' : toolName === 'memory_search' ? '🧭 正在整理后的长期记忆中查找...' : toolName === 'memory_read' ? '📖 正在读取相关记忆卡...' : toolName === 'memory_evidence_search' ? '🔎 正在深层原始资料中核对凭据...' : toolName === 'memory_evidence_read' ? '🧾 正在读取凭据的相邻原文...' : toolName === 'web_search' ? '🌐 正在搜索公开网页...' : toolName === 'web_read' ? '🔗 正在阅读并核对网页...' : toolName === 'chrome_read_authorized_tab' ? '🪟 正在读取普通 Chrome 授权页面...' : toolName === 'browser_session' ? '🧭 正在打开星月舱专属浏览器...' : toolName === 'browser_read' ? '👁️ 正在读取当前登录页面...' : toolName === 'browser_elements' ? '🧩 正在识别当前页可操作元素...' : toolName === 'browser_click' ? '🖱️ 正在安全点击并重新读取页面...' : toolName === 'browser_tabs' ? '🗂️ 正在查看浏览器标签页...' : toolName === 'browser_navigate' ? '➡️ 正在浏览器中打开网页...' : toolName === 'browser_scroll' ? '↕️ 正在滚动查看网页...' : toolName === 'browser_back' ? '↩️ 正在返回上一页...' : "\uD83D\uDEE0\uFE0F ".concat(toolName, "...");
-                            setActiveToolCalls(function (prev) {
-                              return [].concat(_toConsumableArray(prev), [{
-                                id: tc.id,
-                                label: toolLabel
-                              }]);
-                            });
-
-                            // 执行
-                            _context83.next = 12;
-                            return historyTurn.invoke(toolName, toolArgs, {
-                              toolCallId: tc.id,
-                              signal: requestController.signal
-                            });
-                          case 12:
-                            result = _context83.sent;
-                            recordWebToolResult(webResearch, toolName, toolArgs, result);
-
-                            // 记录日志
-                            presented = presentHostToolResult(toolName, result);
-                            toolCallLog.push({
-                              name: toolName,
-                              args: toolArgs,
-                              result: presented.summary,
-                              rawResult: result,
-                              label: toolLabel,
-                              sources: presented.sources,
-                              sourceLayer: presented.sourceLayer
-                            });
-
-                            // 把结果喂回对话历史
-                            conversationMessages.push({
-                              role: 'tool',
-                              tool_call_id: tc.id,
-                              content: result
-                            });
-
-                            // 清掉这个工具的 UI 状态
-                            setActiveToolCalls(function (prev) {
-                              return prev.filter(function (t) {
-                                return t.id !== tc.id;
-                              });
-                            });
-                          case 18:
-                          case "end":
-                            return _context83.stop();
-                        }
-                      }, _loop8);
-                    });
-                    _iterator14.s();
-                  case 53:
-                    if ((_step14 = _iterator14.n()).done) {
-                      _context86.next = 57;
-                      break;
-                    }
-                    return _context86.delegateYield(_loop8(), "t1", 55);
-                  case 55:
-                    _context86.next = 53;
-                    break;
-                  case 57:
-                    _context86.next = 62;
-                    break;
-                  case 59:
-                    _context86.prev = 59;
-                    _context86.t2 = _context86["catch"](50);
-                    _iterator14.e(_context86.t2);
-                  case 62:
-                    _context86.prev = 62;
-                    _iterator14.f();
-                    return _context86.finish(62);
-                  case 65:
-                    _loop7 = /*#__PURE__*/_regeneratorRuntime().mark(function _loop7(researchPass) {
-                      var automaticWebReads, automaticCalls, _loop9, _index3;
-                      return _regeneratorRuntime().wrap(function _loop7$(_context85) {
-                        while (1) switch (_context85.prev = _context85.next) {
-                          case 0:
-                            automaticWebReads = selectAutomaticWebReads(webResearch);
-                            if (!(automaticWebReads.length === 0)) {
-                              _context85.next = 3;
-                              break;
-                            }
-                            return _context85.abrupt("return", 1);
-                          case 3:
-                            automaticCalls = automaticWebReads.map(function (item, index) {
-                              return {
-                                id: "auto-web-read-".concat(Date.now(), "-").concat(round, "-").concat(researchPass, "-").concat(index),
-                                type: 'function',
-                                "function": {
-                                  name: 'web_read',
-                                  arguments: JSON.stringify({
-                                    url: item.url,
-                                    maxChars: 14000
-                                  })
-                                }
-                              };
-                            });
-                            conversationMessages.push({
-                              role: 'assistant',
-                              content: null,
-                              tool_calls: automaticCalls
-                            });
-                            _loop9 = /*#__PURE__*/_regeneratorRuntime().mark(function _loop9() {
-                              var tc, args, label, result, presented;
-                              return _regeneratorRuntime().wrap(function _loop9$(_context84) {
-                                while (1) switch (_context84.prev = _context84.next) {
-                                  case 0:
-                                    tc = automaticCalls[_index3];
-                                    args = JSON.parse(tc["function"].arguments);
-                                    label = '🔗 正在阅读并核对网页...';
-                                    setActiveToolCalls(function (prev) {
-                                      return [].concat(_toConsumableArray(prev), [{
-                                        id: tc.id,
-                                        label: label
-                                      }]);
-                                    });
-                                    _context84.next = 6;
-                                    return executeToolCall('web_read', args, {
-                                      toolCallId: tc.id
-                                    });
-                                  case 6:
-                                    result = _context84.sent;
-                                    recordWebToolResult(webResearch, 'web_read', args, result);
-                                    presented = presentHostToolResult('web_read', result);
-                                    toolCallLog.push({
-                                      name: 'web_read',
-                                      args: args,
-                                      result: presented.summary,
-                                      label: label,
-                                      sources: presented.sources,
-                                      sourceLayer: presented.sourceLayer
-                                    });
-                                    conversationMessages.push({
-                                      role: 'tool',
-                                      tool_call_id: tc.id,
-                                      content: result
-                                    });
-                                    setActiveToolCalls(function (prev) {
-                                      return prev.filter(function (item) {
-                                        return item.id !== tc.id;
-                                      });
-                                    });
-                                  case 12:
-                                  case "end":
-                                    return _context84.stop();
-                                }
-                              }, _loop9);
-                            });
-                            _index3 = 0;
-                          case 7:
-                            if (!(_index3 < automaticCalls.length)) {
-                              _context85.next = 12;
-                              break;
-                            }
-                            return _context85.delegateYield(_loop9(), "t0", 9);
-                          case 9:
-                            _index3++;
-                            _context85.next = 7;
-                            break;
-                          case 12:
-                          case "end":
-                            return _context85.stop();
-                        }
-                      }, _loop7);
-                    });
-                    researchPass = 0;
-                  case 67:
-                    if (!(researchPass < 3)) {
-                      _context86.next = 74;
-                      break;
-                    }
-                    return _context86.delegateYield(_loop7(researchPass), "t3", 69);
-                  case 69:
-                    if (!_context86.t3) {
-                      _context86.next = 71;
-                      break;
-                    }
-                    return _context86.abrupt("break", 74);
-                  case 71:
-                    researchPass++;
-                    _context86.next = 67;
-                    break;
-                  case 74:
-                    return _context86.abrupt("return", 1);
-                  case 75:
-                    if (!(requireNaturalBrowserAction && !naturalActionRecoveryAttempted && toolCallLog.some(function (item) {
-                      return item.name === 'browser_elements';
-                    }) && !toolCallLog.some(function (item) {
-                      return item.name === 'browser_click';
-                    }))) {
-                      _context86.next = 79;
-                      break;
-                    }
-                    naturalActionRecoveryAttempted = true;
-                    conversationMessages.push({
-                      role: 'system',
-                      content: '柒柒给的是自然页面操作目标，不是在索要元素编号。你已经取得真实元素清单但尚未执行动作。请根据她原本的目标选择语义匹配且低风险的元素，立即调用 browser_click；只有真实存在多个无法区分的同名目标时才询问她，禁止要求她抄写编号。'
-                    });
-                    return _context86.abrupt("return", 1);
-                  case 79:
-                    return _context86.abrupt("return", 0);
-                  case 80:
-                  case "end":
-                    return _context86.stop();
-                }
-              }, _loop6, null, [[3, 12], [50, 59, 62, 65]]);
-            });
-            round = 0;
-          case 295:
-            if (!(round < maxRounds)) {
-              _context88.next = 305;
-              break;
-            }
-            return _context88.delegateYield(_loop6(round), "t6", 297);
-          case 297:
-            _ret4 = _context88.t6;
-            if (!(_ret4 === 0)) {
-              _context88.next = 300;
-              break;
-            }
-            return _context88.abrupt("break", 305);
-          case 300:
-            if (!(_ret4 === 1)) {
-              _context88.next = 302;
-              break;
-            }
-            return _context88.abrupt("continue", 302);
-          case 302:
-            round++;
-            _context88.next = 295;
-            break;
-          case 305:
-            // 处理 <think> 标签
-            _thinkMatch3 = _aiText3.match(/<think>([\s\S]*?)<\/think>/);
-            if (_thinkMatch3) {
-              _reasoningText3 = _thinkMatch3[1].trim() + (_reasoningText3 ? '\n' + _reasoningText3 : '');
-              _aiText3 = _aiText3.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            if (!_aiText3 && !_reasoningText3) _aiText3 = "无回复";
-            _aiText3 = enforceFileWriteAnswer(enforceCodexDelegationAnswer(enforceAuthorizedFileAnswer(enforceNaturalBrowserAction(enforceAuthenticatedBrowserEvidence(enforceDedicatedBrowserInstructions(enforceChromeBridgeEvidence(enforceCurrentBrowserEvidence(_aiText3, requireCurrentBrowserRead, toolCallLog), requireChromeBridgeRead, toolCallLog), toolCallLog), toolCallLog), requireNaturalBrowserAction, toolCallLog, conversationMessages), conversationMessages, toolCallLog), conversationMessages, toolCallLog), conversationMessages, toolCallLog);
-            _context88.next = 311;
-            return finalizeAssistantText(_aiText3, {
-              sessionId: activeSessionId,
-              messageCount: newHistory.length + 1,
-              request: {
-                payload: _objectSpread(_objectSpread({}, payload), {}, {
-                  messages: conversationMessages
-                }),
-                url: endpointUrl,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 311:
-            _aiText3 = _context88.sent;
-            // 构建工具调用摘要（折叠展示在消息顶部）
-            toolCallSummary = '';
-            if (toolCallLog.length > 0) {
-              toolCallSummary = toolCallLog.map(function (t) {
-                return t.label;
-              }).join('\n');
-            }
-            _finalMsgs3 = [].concat(_toConsumableArray(newHistory), [{
-              role: 'model',
-              content: _aiText3,
-              reasoningContent: _reasoningText3,
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: turnModelName,
-              toolCalls: toolCallLog.length > 0 ? persistToolCalls(toolCallLog) : undefined,
-              toolCallSummary: toolCallSummary || undefined,
-              variants: [{
-                content: _aiText3,
-                reasoningContent: _reasoningText3,
-                modelName: turnModelName,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }]);
-            displayTurn(requestController, _finalMsgs3);
-            setActiveToolCalls([]);
-            cancelPendingTurnSave(requestController);
-            _context88.prev = 318;
-            _completedSession2 = {
-              id: activeSessionId,
-              title: '新对话',
-              messages: _finalMsgs3,
-              timestamp: Date.now()
-            };
-            _context88.next = 322;
-            return idbPutSessionSafe(_completedSession2);
-          case 322:
-            _context88.next = 324;
-            return resyncAfterRecoveredSessionSave(_completedSession2);
-          case 324:
-            _context88.next = 329;
-            break;
-          case 326:
-            _context88.prev = 326;
-            _context88.t7 = _context88["catch"](318);
-            console.error('[星月舱] 非流式 tool-use flush 失败', _context88.t7);
-          case 329:
-            if (isFirstMessage) autoGenerateTitle(activeSessionId, [].concat(_toConsumableArray(newHistory), [{
-              role: 'model',
-              content: _aiText3
-            }]));
-            _context88.next = 428;
-            break;
-          case 332:
-            if (turnStreamOutput) {
-              _context88.next = 365;
-              break;
-            }
-            _context88.next = 335;
-            return requestChatForTurn({
-              url: endpointUrl,
-              headers: headers,
-              payload: payload,
-              signal: requestController.signal
-            });
-          case 335:
-            response = _context88.sent;
-            _context88.next = 338;
-            return response.json();
-          case 338:
-            data = _context88.sent;
-            parsedMessage = readChatMessage(data);
-            _aiText4 = parsedMessage.content;
-            _reasoningText4 = parsedMessage.reasoningContent;
-            _thinkMatch4 = _aiText4.match(/<think>([\s\S]*?)<\/think>/);
-            if (_thinkMatch4) {
-              _reasoningText4 = _thinkMatch4[1].trim() + (_reasoningText4 ? '\n' + _reasoningText4 : '');
-              _aiText4 = _aiText4.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            if (!_aiText4 && !_reasoningText4) _aiText4 = "无回复";
-            _context88.next = 347;
-            return finalizeAssistantText(_aiText4, {
-              sessionId: activeSessionId,
-              messageCount: newHistory.length + 1,
-              request: {
-                payload: payload,
-                url: endpointUrl,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 347:
-            _aiText4 = _context88.sent;
-            _finalMsgs4 = [].concat(_toConsumableArray(newHistory), [{
-              role: 'model',
-              content: _aiText4,
-              reasoningContent: _reasoningText4,
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: turnModelName,
-              variants: [{
-                content: _aiText4,
-                reasoningContent: _reasoningText4,
-                modelName: turnModelName,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            }]);
-            displayTurn(requestController, _finalMsgs4);
-            // ★ 清掉 pending 的节流保存（即将做权威性同步 flush）
-            cancelPendingTurnSave(requestController);
-            // 强制 flush 完整会话到 IndexedDB
-            _context88.prev = 351;
-            // ★ 用 idbPutSessionSafe ——它内部强制保留数据库现有 title
-            _completedSession3 = {
-              id: activeSessionId,
-              title: '新对话',
-              // 占位 —— Safe 会用数据库里的真 title 替换
-              messages: _finalMsgs4,
-              timestamp: Date.now()
-            };
-            _context88.next = 355;
-            return idbPutSessionSafe(_completedSession3);
-          case 355:
-            _context88.next = 357;
-            return resyncAfterRecoveredSessionSave(_completedSession3);
-          case 357:
-            _context88.next = 362;
-            break;
-          case 359:
-            _context88.prev = 359;
-            _context88.t8 = _context88["catch"](351);
-            console.error('[星月舱] 非流式 flush 失败', _context88.t8);
-          case 362:
-            if (isFirstMessage) autoGenerateTitle(activeSessionId, [].concat(_toConsumableArray(newHistory), [{
-              role: 'model',
-              content: _aiText4
-            }]));
-            _context88.next = 428;
-            break;
-          case 365:
-            // ★ 流式分支（暂不支持 tool use 循环——流式时不带 tools，回退到纯文本生成）
-            // v8.1 再加流式 tool use 支持
-            streamPayload = _objectSpread({}, payload);
-            if (streamPayload.tools) delete streamPayload.tools; // 流式暂不带工具
-            holdStreamingDraft = streamingToolFirstRequired(streamPayload.messages);
-            if (!holdStreamingDraft) {
-              _context88.next = 372;
-              break;
-            }
-            _context88.t9 = null;
-            _context88.next = 375;
-            break;
-          case 372:
-            _context88.next = 374;
-            return requestChatForTurn({
-              url: endpointUrl,
-              headers: headers,
-              payload: streamPayload,
-              signal: requestController.signal
-            });
-          case 374:
-            _context88.t9 = _context88.sent;
-          case 375:
-            _response = _context88.t9;
-            reader = holdStreamingDraft ? {
-              read: function () {
-                var _read = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee79() {
-                  return _regeneratorRuntime().wrap(function _callee79$(_context87) {
-                    while (1) switch (_context87.prev = _context87.next) {
-                      case 0:
-                        return _context87.abrupt("return", {
-                          done: true,
-                          value: undefined
-                        });
-                      case 1:
-                      case "end":
-                        return _context87.stop();
-                    }
-                  }, _callee79);
-                }));
-                function read() {
-                  return _read.apply(this, arguments);
-                }
-                return read;
-              }()
-            } : _response.body.getReader();
-            decoder = new TextDecoder("utf-8");
-            _aiText5 = "";
-            _reasoningText5 = "";
-            streamingPlaceholder = {
-              role: 'model',
-              content: '',
-              reasoningContent: '',
-              timestamp: getTimestamp(),
-              timestampRaw: Date.now(),
-              modelName: turnModelName,
-              variants: [{
-                content: '',
-                reasoningContent: '',
-                modelName: turnModelName,
-                timestamp: getTimestamp()
-              }],
-              currentVariantIndex: 0
-            };
-            streamingStartMessages = [].concat(_toConsumableArray(newHistory), [streamingPlaceholder]);
-            streamSnapshot = streamingStartMessages;
-            displayTurn(requestController, streamingStartMessages);
-            buffer = "";
-            finalContentToTitle = "";
-          case 386:
-            if (!true) {
-              _context88.next = 428;
-              break;
-            }
-            _context88.next = 389;
-            return reader.read();
-          case 389:
-            _yield$reader$read3 = _context88.sent;
-            done = _yield$reader$read3.done;
-            value = _yield$reader$read3.value;
-            if (!done) {
-              _context88.next = 421;
-              break;
-            }
-            tail = consumeBufferedStreamTail(buffer, _aiText5, _reasoningText5);
-            _aiText5 = tail.text;
-            _reasoningText5 = tail.reasoning;
-            buffer = '';
-            _context88.next = 399;
-            return resolveStreamingToolRequests({
-              initialText: _aiText5,
-              initialReasoning: _reasoningText5,
-              basePayload: streamPayload,
-              url: endpointUrl,
-              headers: headers,
-              signal: requestController.signal
-            });
-          case 399:
-            searchResult = _context88.sent;
-            _aiText5 = searchResult.text;
-            _reasoningText5 = searchResult.reasoning;
-            _context88.next = 404;
-            return finalizeAssistantText(_aiText5, {
-              sessionId: activeSessionId,
-              messageCount: newHistory.length + 1,
-              request: {
-                payload: streamPayload,
-                url: endpointUrl,
-                headers: headers,
-                signal: requestController.signal
-              }
-            });
-          case 404:
-            cleanedAiText = _context88.sent;
-            finalDisplay = cleanedAiText;
-            thinkMatchFinal = cleanedAiText.match(/<think>([\s\S]*?)<\/think>/);
-            if (thinkMatchFinal) {
-              finalDisplay = cleanedAiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
-            }
-            finalModel = commitStreamedMessageVariant(streamingPlaceholder, 0, finalDisplay, _reasoningText5, getTimestamp());
-            finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
-            finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(function (item) {
-              return item.label;
-            }).join('\n') : undefined;
-            _finalMsgs5 = [].concat(_toConsumableArray(newHistory), [finalModel]);
-            streamSnapshot = _finalMsgs5;
-            displayTurn(requestController, _finalMsgs5);
-            finalContentToTitle = finalDisplay;
-            // ★ 清掉 pending 的节流保存（即将做权威性同步 flush）
-            cancelPendingTurnSave(requestController);
-            // 完成快照先落本地，再按同一生成事务提交到主机；不会读
-            // 一个可能仍滞后的 messagesRef，也不会把半成品送入队列。
-            _context88.next = 418;
-            return syncCompletedStreamSession({
-              id: activeSessionId,
-              title: '新对话',
-              // 占位 —— Safe 会用数据库里的真 title 替换
-              messages: _finalMsgs5,
-              timestamp: Date.now()
-            }, streamSyncGuard);
-          case 418:
-            console.log('[星月舱] 流式结束已落盘', activeSessionId, '条数:', _finalMsgs5.length);
-            if (isFirstMessage) autoGenerateTitle(activeSessionId, [].concat(_toConsumableArray(newHistory), [{
-              role: 'model',
-              content: finalContentToTitle
-            }]));
-            return _context88.abrupt("break", 428);
-          case 421:
-            buffer += decoder.decode(value, {
-              stream: true
-            });
-            lines = buffer.split('\n');
-            buffer = lines.pop();
-            _iterator15 = _createForOfIteratorHelper(lines);
-            try {
-              for (_iterator15.s(); !(_step15 = _iterator15.n()).done;) {
-                line = _step15.value;
-                line = line.trim();
-                delta = readStreamLine(line);
-                if (delta) {
-                  touchStreamSyncGuard(streamSyncGuard);
+                  const parsedVideo = a5ReadCompletedReply(unifiedResult, requestController, { unified: true });
+                  let aiText = String(parsedVideo.content || '').trim();
+                  let reasoningText = String(parsedVideo.reasoningContent || '').trim();
+                  const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
+                  if (thinkMatch) {
+                      reasoningText = thinkMatch[1].trim() + (reasoningText ? `\n${reasoningText}` : '');
+                      aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
+                  }
+                  if (!aiText && !reasoningText) aiText = '无回复';
                   try {
-                    _reasoningText5 += delta.reasoningContent;
-                    _aiText5 += delta.content;
-                    displayReasoning = _reasoningText5;
-                    displayContent = _aiText5;
-                    _thinkMatch5 = _aiText5.match(/<think>([\s\S]*?)(<\/think>|$)/);
-                    if (_thinkMatch5) {
-                      displayReasoning = (_reasoningText5 ? _reasoningText5 + '\n' : '') + _thinkMatch5[1].trim();
-                      displayContent = _aiText5.replace(/<think>[\s\S]*?(<\/think>|$)/, '').trim();
-                    }
-                    displayContent = (_window$XingyueDiaryI6 = (_window$XingyueDiaryI7 = window.XingyueDiaryIntent) === null || _window$XingyueDiaryI7 === void 0 ? void 0 : _window$XingyueDiaryI7.stripForDisplay(displayContent)) !== null && _window$XingyueDiaryI6 !== void 0 ? _window$XingyueDiaryI6 : displayContent;
-                    displayContent = (_window$XingyueMemory13 = (_window$XingyueMemory14 = window.XingyueMemoryCandidateIntent) === null || _window$XingyueMemory14 === void 0 ? void 0 : _window$XingyueMemory14.stripForDisplay(displayContent)) !== null && _window$XingyueMemory13 !== void 0 ? _window$XingyueMemory13 : displayContent;
-                    displayContent = stripVaultReadForDisplay(displayContent);
-                    displayContent = processHealthTag(displayContent);
-                    finalContentToTitle = displayContent;
-                    newMsgs = _toConsumableArray(streamSnapshot);
-                    lastMsg = newMsgs[newMsgs.length - 1];
-                    lastMsg.content = displayContent;
-                    lastMsg.reasoningContent = displayReasoning;
-                    lastMsg.variants[0].content = displayContent;
-                    lastMsg.variants[0].reasoningContent = displayReasoning;
-                    if (!holdStreamingDraft) displayTurn(requestController, streamSnapshot = newMsgs);
-                  } catch (e) {}
-                }
+                      aiText = await finalizeAssistantText(aiText, {
+                          sessionId: activeSessionId,
+                          messageCount: newHistory.length + 1,
+                          request: { payload: generated.payload, url: route.client.chatPath || '/api/chat/completions', headers: {}, signal: requestController.signal }
+                      });
+                  } catch (finalizeError) {
+                      // A post-response memory/diary hook must not turn a completed
+                      // billable answer into a retryable request.
+                      console.warn('[星月舱] 统一模型回复后处理失败，保留原正文', finalizeError);
+                  }
+                  if (!videoSessionIsCurrent() || !a5OwnsTurn(requestController) || requestController.signal.aborted) return;
+                  const unifiedModel = String(unifiedResult?.model || unifiedVideoStatus?.model || '统一模型');
+                  const assistantMessage = {
+                      role: 'model',
+                      content: aiText,
+                      reasoningContent: reasoningText,
+                      timestamp: getTimestamp(),
+                      timestampRaw: Date.now(),
+                      modelName: unifiedModel,
+                      variants: [{ content: aiText, reasoningContent: reasoningText, modelName: unifiedModel, timestamp: getTimestamp() }],
+                      currentVariantIndex: 0,
+                      ...(Number.isFinite(Number(unifiedResult?.turnCalls)) ? { turnCalls: Number(unifiedResult.turnCalls) } : {})
+                  };
+                  const finalMsgs = [...newHistory, assistantMessage];
+                  a5AssertTurn(requestController);
+                  streamSnapshot = finalMsgs;
+                  displayTurn(requestController, finalMsgs);
+                  setInput('');
+                  setAttachments([]);
+                  setActiveToolCalls([]);
+                  if (selectedVideoForRequest) releasePendingVideo();
+                  cancelPendingTurnSave(requestController);
+                  try {
+                      const existingSession = historySessionsRef.current.find(session => String(session?.id) === String(activeSessionId)) || null;
+                      const existingTitle = existingSession?.title && existingSession.title !== '新对话'
+                          ? existingSession.title
+                          : '';
+                      const completedSession = {
+                          id: activeSessionId,
+                          // A direct video first turn must not call the legacy
+                          // title-generation model. Preserve an existing window
+                          // title/creation time; otherwise derive both locally.
+                          title: existingTitle || titleFromMessages(finalMsgs) || '新对话',
+                          messages: finalMsgs,
+                          timestamp: Date.now(),
+                          createdAt: a4KnownWindowCreationTime(activeSessionId,existingSession)
+                      };
+                      await idbPutSessionSafe(completedSession);
+                      await resyncAfterRecoveredSessionSave(completedSession);
+                  } catch (saveError) {
+                      console.error('[星月舱] 统一模型回复落盘失败，已保留当前界面内容', saveError);
+                  }
+                  // Unified video uses the local title above even for the first
+                  // message; never send a second old-model title request.
+                  a5ForgetTurnDraft(activeSessionId);
+                  a5MaybeNameFirstReply(activeSessionId, previousMessagesForTitle, streamSnapshot, route);
+                  showToast(selectedVideoForRequest ? '已用统一模型直读原片并回复' : '已用统一模型回复');
+              } catch (err) {
+                  if (!videoSessionIsCurrent()) return;
+                  const cancelled = isAbortError(err) || requestController.signal.aborted;
+                  const message = cancelled
+                      ? '已取消统一模型请求，尚未发送聊天消息。可点击重试。'
+                      : (err?.message || '统一模型请求失败，尚未发送聊天消息。可点击重试。');
+                  a5MarkTurnFailure(requestController, err, [], null);
+                  markUnifiedVideoFailure(message);
+                  setError(message);
+                  showToast(message);
+              } finally {
+                  if (videoAbortControllerRef.current === requestController) videoAbortControllerRef.current = null;
+                  if (chatAbortControllerRef.current === requestController) {
+                      finishWindowTurn(requestController);
+                      setActiveToolCalls([]);
+                  }
               }
-            } catch (err) {
-              _iterator15.e(err);
-            } finally {
-              _iterator15.f();
-            }
-            _context88.next = 386;
-            break;
-          case 428:
-            _context88.next = 459;
-            break;
-          case 430:
-            _context88.prev = 430;
-            _context88.t10 = _context88["catch"](265);
-            if (!isAbortError(_context88.t10)) {
-              _context88.next = 445;
-              break;
-            }
-            setError(null);
-            stoppedMessages = streamSnapshot || newHistory;
-            if (!(((_streamSyncGuard7 = streamSyncGuard) === null || _streamSyncGuard7 === void 0 ? void 0 : _streamSyncGuard7.state) === 'streaming')) {
-              _context88.next = 440;
-              break;
-            }
-            _context88.next = 438;
-            return syncStreamTerminalSession({
-              id: activeSessionId,
-              title: '新对话',
-              messages: stoppedMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'stopped'
-            });
-          case 438:
-            _context88.next = 443;
-            break;
-          case 440:
-            if (!(stoppedMessages !== null && stoppedMessages !== void 0 && stoppedMessages.length)) {
-              _context88.next = 443;
-              break;
-            }
-            _context88.next = 443;
-            return idbPutSessionSafe({
-              id: activeSessionId,
-              title: '新对话',
-              messages: stoppedMessages,
-              timestamp: Date.now()
-            })["catch"](function (saveError) {
-              return console.error('[星月舱] 停止生成后的保存失败', saveError);
-            });
-          case 443:
-            showToast('已停止生成，已保留当前内容');
-            return _context88.abrupt("return");
-          case 445:
-            failedMessages = _toConsumableArray(streamSnapshot || newHistory);
-            last = failedMessages[failedMessages.length - 1];
-            if (last && last.role === 'model') {
-              errContent = (last.content ? last.content + '\n\n' : '') + "\u26A0\uFE0F \u8FDE\u63A5\u4E2D\u65AD: ".concat(_context88.t10.message);
-              failedMessages[failedMessages.length - 1] = _objectSpread(_objectSpread({}, last), {}, {
-                content: errContent,
-                variants: [_objectSpread(_objectSpread({}, ((_last$variants = last.variants) === null || _last$variants === void 0 ? void 0 : _last$variants[0]) || {}), {}, {
-                  content: errContent,
-                  reasoningContent: last.reasoningContent || '',
-                  modelName: config.model,
-                  timestamp: last.timestamp || getTimestamp()
-                })],
-                currentVariantIndex: 0
-              });
-            } else {
-              failedMessages.push({
-                role: 'model',
-                content: "\u26A0\uFE0F \u8BF7\u6C42\u5931\u8D25: ".concat(_context88.t10.message),
-                timestamp: getTimestamp(),
-                modelName: config.model,
-                variants: [{
-                  content: "\u26A0\uFE0F \u8BF7\u6C42\u5931\u8D25: ".concat(_context88.t10.message),
-                  reasoningContent: '',
-                  modelName: config.model,
-                  timestamp: getTimestamp()
-                }],
-                currentVariantIndex: 0
-              });
-            }
-            streamSnapshot = failedMessages;
-            if (((_activeTurnRef$curren9 = activeTurnRef.current) === null || _activeTurnRef$curren9 === void 0 ? void 0 : _activeTurnRef$curren9.sessionId) === currentSessionIdRef.current) setError(_context88.t10.message);
-            displayTurn(requestController, failedMessages);
-            if (!(((_streamSyncGuard8 = streamSyncGuard) === null || _streamSyncGuard8 === void 0 ? void 0 : _streamSyncGuard8.state) === 'streaming')) {
-              _context88.next = 456;
-              break;
-            }
-            _context88.next = 454;
-            return syncStreamTerminalSession({
-              id: activeSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            });
-          case 454:
-            _context88.next = 459;
-            break;
-          case 456:
-            if (!(failedMessages !== null && failedMessages !== void 0 && failedMessages.length)) {
-              _context88.next = 459;
-              break;
-            }
-            _context88.next = 459;
-            return idbPutSessionSafe({
-              id: activeSessionId,
-              title: '新对话',
-              messages: failedMessages,
-              timestamp: Date.now()
-            })["catch"](function (saveError) {
-              return console.error('[星月舱] 请求失败后的保存失败', saveError);
-            });
-          case 459:
-            _context88.prev = 459;
-            if (!(((_streamSyncGuard9 = streamSyncGuard) === null || _streamSyncGuard9 === void 0 ? void 0 : _streamSyncGuard9.state) === 'streaming')) {
-              _context88.next = 463;
-              break;
-            }
-            _context88.next = 463;
-            return syncStreamTerminalSession({
-              id: activeSessionId,
-              title: '新对话',
-              messages: streamSnapshot || newHistory,
-              timestamp: Date.now()
-            }, streamSyncGuard, {
-              terminalState: 'failed'
-            })["catch"](function () {
-              return abortStreamSyncGuard(streamSyncGuard);
-            });
-          case 463:
-            finishWindowTurn(requestController);
-            setActiveToolCalls([]);
-            continuityMessages = streamSnapshot;
-            continuityLast = continuityMessages === null || continuityMessages === void 0 ? void 0 : continuityMessages.at(-1);
-            continuityText = String((continuityLast === null || continuityLast === void 0 ? void 0 : continuityLast.content) || '');
-            if ((continuityLast === null || continuityLast === void 0 ? void 0 : continuityLast.role) === 'model' && !continuityText.startsWith('⚠️') && !continuityText.includes('⚠️ 连接中断')) {
-              setTimeout(function () {
-                if (chatAbortControllerRef.current || currentSessionIdRef.current !== activeSessionId || messagesRef.current !== continuityMessages) return;
-                void ensureRollingContinuity(continuityMessages, {
-                  silent: true
-                })["catch"](function (reason) {
-                  return console.warn('[星月舱] 本轮滚动衔接暂未生成，将保留原游标重试', reason);
-                });
-              }, 800);
-            }
-            return _context88.finish(459);
-          case 470:
-          case "end":
-            return _context88.stop();
-        }
-      }, _callee80, null, [[70, 88, 97, 100], [117, 123], [128, 149, 153, 156], [183, 242, 251, 255], [208, 214], [226, 236], [265, 430, 459, 470], [318, 326], [351, 359]]);
-    }));
-    return function handleSend() {
-      return _ref107.apply(this, arguments);
-    };
-  }();
+              return;
+          }
+
+          const requestChatForTurn = route.request;
+          // The existing formal tool loop is non-streaming by design. The
+          // unified adapter returns the same OpenAI message/tool_call shape;
+          // forcing this local turn to JSON keeps tool continuations intact
+          // without changing the saved main-chat stream preference.
+          const turnStreamOutput = useUnifiedChat ? false : config.streamOutput;
+          const turnModelName = useUnifiedChat ? (unifiedVideoStatus?.model || '统一模型') : config.model;
+          let streamSyncGuard = null;
+          try {
+              let { url, headers, payload } = await generatePayload(newHistory, false);
+              let endpointUrl = url;
+              streamSyncGuard = turnStreamOutput ? beginStreamSyncGuard(activeSessionId) : null;
+
+              // ★ v8.0 Tool Use 循环（非流式）
+              // 如果模型返回 tool_use，执行工具 → 喂回结果 → 再次请求，直到模型返回纯文本
+              console.log('[星月舱 Tool Use] 检查入口条件:', 'stream:', turnStreamOutput, 'apiType:', config.apiType, 'hasTools:', !!payload.tools, 'toolCount:', payload.tools?.length, 'unified:', useUnifiedChat);
+              if (!turnStreamOutput && payload.tools) {
+                  console.log('[星月舱 Tool Use] ✅ 进入 tool use 循环分支');
+                  let conversationMessages = [...payload.messages];
+                  let aiText = ''; let reasoningText = '';
+                  let toolCallLog = []; // 记录工具调用过程，用于 UI 展示
+                  const historyTurn = createHistoryTurn();
+                  const webResearch = createWebResearchState(conversationMessages);
+                  const initialWebRequest = initialPublicWebToolRequest(conversationMessages);
+                  const browserClickRequest = currentBrowserClickRequest(conversationMessages);
+                  const requireChromeBridgeRead = !currentFileAccessRequest(conversationMessages) && currentChromeBridgeReadRequirement(conversationMessages);
+                  const requireNaturalBrowserAction = !requireChromeBridgeRead && currentBrowserNaturalActionRequirement(conversationMessages);
+                  const requireBrowserElements = !requireChromeBridgeRead && (currentBrowserElementsRequirement(conversationMessages) || requireNaturalBrowserAction);
+                  const requireCurrentBrowserRead = !requireChromeBridgeRead && !requireBrowserElements && currentBrowserReadRequirement(conversationMessages);
+                  let naturalActionRecoveryAttempted = false;
+                  let maxRounds = 7; // 自然页面动作可能需要打开、等待、重识别、点击和读取；仍保留安全上限
+                  const retrievalPlan = buildMemoryRetrievalPlan(conversationMessages);
+                  if (retrievalPlan.requiresHost && !retrievalPlan.hostOnline) {
+                      aiText = hostRequiredReply(retrievalPlan);
+                      maxRounds = 0;
+                  }
+
+                  for (let round = 0; round < maxRounds; round++) {
+                      const currentPayload = { ...payload, messages: conversationMessages, stream: false };
+                      const finalHistory = historyTurn.active() && (historyTurn.exhausted() || round >= 4);
+                      if (finalHistory) {
+                          delete currentPayload.tools;
+                          delete currentPayload.tool_choice;
+                          currentPayload.messages = [...conversationMessages, { role: 'system', content: historyFinalInstruction }];
+                      }
+                      let data;
+                      try {
+                          const resp = await requestChatForTurn({ url: endpointUrl, headers, payload: currentPayload, signal: requestController.signal });
+                          data = await resp.json();
+                      } catch (error) {
+                          if (!historyTurn.active() || a5ReplyDidNotComplete(error, requestController.signal)) throw error;
+                          aiText = '历史查询后的模型回答未完成，已保留本轮查阅来源，可展开核对。没有把未完成的回答当作成功。';
+                          break;
+                      }
+                      console.log('[星月舱 Tool Use] Round', round, 'API返回:', JSON.stringify(data.choices?.[0]?.finish_reason), 'tool_calls:', JSON.stringify(data.choices?.[0]?.message?.tool_calls || 'none'));
+                      const parsedMessage = a5ReadCompletedReply(data, requestController, { unified: useUnifiedChat, allowTools: true });
+                      const messageObj = parsedMessage.message;
+                      const finishReason = parsedMessage.finishReason;
+
+                      if (!messageObj) throw new Error('API 返回空消息');
+
+                      // 收集文本部分（可能在工具调用前就有一些文本）
+                      if (messageObj.content) aiText += messageObj.content;
+                      if (messageObj.reasoning_content) reasoningText += messageObj.reasoning_content;
+                      if (finalHistory) {
+                          aiText = stripStreamingToolTags(stripHiddenReasoningForHostTags(messageObj.content || '')) || '本轮已取得查询结果，但模型没有生成可显示的回答；可展开查阅来源核对。';
+                          break;
+                      }
+
+                      let effectiveToolCalls = Array.isArray(messageObj.tool_calls) ? [...messageObj.tool_calls] : [];
+                      if ((retrievalPlan.forceCuratedSearch || retrievalPlan.forceEvidenceSearch) && retrievalPlan.hostOnline && !retrievalPlan.explicitCloud) {
+                          // 主机历史意图禁止模型把查询降级为云书房；电脑聊天档案/GPT 导出
+                          // 还会在下方用 plan 强制补齐正确 sourceIds。
+                          effectiveToolCalls = effectiveToolCalls.filter(call => call.function?.name !== 'vault_read');
+                          const hasHistoryToolCall = effectiveToolCalls.some(call => ['memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read', 'memory_sources'].includes(call.function?.name));
+                          const historyToolAlreadyUsed = toolCallLog.some(item => ['memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read', 'memory_sources'].includes(item.name));
+                          if (!hasHistoryToolCall && !historyToolAlreadyUsed) {
+                              const historyToolName = retrievalPlan.forceEvidenceSearch ? 'memory_evidence_search' : 'memory_search';
+                              const historyToolArgs = retrievalPlan.forceEvidenceSearch
+                                  ? historySourceExtras(retrievalPlan, { query: retrievalPlan.query, limit: 4 })
+                                  : { query: retrievalPlan.query };
+                              effectiveToolCalls.unshift({
+                                  id: `auto-history-${Date.now()}-${round}`,
+                                  type: 'function',
+                                  function: {
+                                      name: historyToolName,
+                                      arguments: JSON.stringify(historyToolArgs)
+                                  }
+                              });
+                          }
+                      }
+                      if (initialWebRequest && !toolCallLog.some(item => item.name === initialWebRequest.name) && !effectiveToolCalls.some(call => call.function?.name === initialWebRequest.name)) {
+                          effectiveToolCalls = effectiveToolCalls.filter(call => !['memory_sources', 'memory_search', 'memory_read', 'memory_evidence_search', 'memory_evidence_read'].includes(call.function?.name));
+                          effectiveToolCalls.push({
+                              id: `auto-web-start-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: initialWebRequest.name, arguments: JSON.stringify(initialWebRequest.args) }
+                          });
+                      }
+                      if (browserClickRequest && !toolCallLog.some(item => item.name === 'browser_click') && !effectiveToolCalls.some(call => call.function?.name === 'browser_click')) {
+                          effectiveToolCalls.push({
+                              id: `auto-browser-click-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: 'browser_click', arguments: JSON.stringify(browserClickRequest.args) }
+                          });
+                      }
+                      if (requireCurrentBrowserRead && !toolCallLog.some(item => item.name === 'browser_read') && !effectiveToolCalls.some(call => call.function?.name === 'browser_read')) {
+                          effectiveToolCalls = effectiveToolCalls.filter(call => call.function?.name !== 'browser_session');
+                          effectiveToolCalls.push({
+                              id: `auto-browser-read-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: 'browser_read', arguments: JSON.stringify({ maxChars: 14000 }) }
+                          });
+                      }
+                      if (requireBrowserElements && !toolCallLog.some(item => item.name === 'browser_elements') && !effectiveToolCalls.some(call => call.function?.name === 'browser_elements')) {
+                          effectiveToolCalls.push({
+                              id: `auto-browser-elements-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: 'browser_elements', arguments: JSON.stringify({ limit: 80 }) }
+                          });
+                      }
+                      if (requireChromeBridgeRead && !toolCallLog.some(item => item.name === 'chrome_read_authorized_tab') && !effectiveToolCalls.some(call => call.function?.name === 'chrome_read_authorized_tab')) {
+                          effectiveToolCalls = effectiveToolCalls.filter(call => call.function?.name !== 'browser_session');
+                          effectiveToolCalls.push({
+                              id: `auto-chrome-read-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: 'chrome_read_authorized_tab', arguments: '{}' }
+                          });
+                      }
+                      const automaticNaturalRequest = naturalBrowserNextRequest(conversationMessages, toolCallLog);
+                      if (automaticNaturalRequest && !effectiveToolCalls.some(call => call.function?.name === automaticNaturalRequest.name)) {
+                          effectiveToolCalls.unshift({
+                              id: `auto-browser-natural-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: {
+                                  name: automaticNaturalRequest.name,
+                                  arguments: JSON.stringify(automaticNaturalRequest.args)
+                              }
+                          });
+                      }
+                      const automaticCodexRequest = automaticCodexNextRequest(conversationMessages, toolCallLog);
+                      if (automaticCodexRequest) {
+                          effectiveToolCalls = effectiveToolCalls.filter(call => !['file_scopes', 'file_list', 'file_stat', 'file_search', 'file_read', 'file_write_preview', 'codex_delegate'].includes(call.function?.name));
+                          effectiveToolCalls.unshift({
+                              id: `auto-codex-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: automaticCodexRequest.name, arguments: JSON.stringify(automaticCodexRequest.args) }
+                          });
+                      }
+                      const automaticFileRequest = automaticFileNextRequest(conversationMessages, toolCallLog);
+                      const explicitFileWrite = Boolean(currentFileWriteRequirement(conversationMessages)?.explicitContent);
+                      if (explicitFileWrite) {
+                          effectiveToolCalls = excludeModelFileToolsForExplicitWrite(effectiveToolCalls, conversationMessages, call => call.function?.name);
+                      } else if (automaticFileRequest?.name === 'file_write_preview') {
+                          effectiveToolCalls = effectiveToolCalls.filter(call => !['file_scopes', 'file_list', 'file_stat', 'file_search', 'file_read'].includes(call.function?.name));
+                      }
+                      if (automaticFileRequest && (explicitFileWrite || !effectiveToolCalls.some(call => call.function?.name === automaticFileRequest.name))) {
+                          effectiveToolCalls.unshift({
+                              id: `auto-file-${Date.now()}-${round}`,
+                              type: 'function',
+                              function: { name: automaticFileRequest.name, arguments: JSON.stringify(automaticFileRequest.args) }
+                          });
+                      }
+
+                      if (effectiveToolCalls.some(call => ['file_list', 'file_stat', 'file_search', 'file_read', 'file_write_preview', 'codex_delegate', 'web_search', 'web_read', 'browser_read', 'browser_elements', 'browser_click', 'chrome_read_authorized_tab'].includes(call.function?.name))) {
+                          // 网页证据尚未返回前的模型正文只是草稿，不能和查证后的回答拼在一起。
+                          aiText = '';
+                      }
+
+                      // 检查是否有工具调用
+                      if (finishReason === 'tool_calls' || effectiveToolCalls.length > 0) {
+                          // 把 assistant 的带 tool_calls 的消息加入对话历史
+                          // ★ DeepSeek thinking 模式要求 reasoning_content 也回传
+                          const assistantMsg = {
+                              role: 'assistant',
+                              content: messageObj.content || null,
+                              tool_calls: effectiveToolCalls
+                          };
+                          if (messageObj.reasoning_content) {
+                              assistantMsg.reasoning_content = messageObj.reasoning_content;
+                          }
+                          conversationMessages.push(assistantMsg);
+
+                          // 逐个执行工具调用
+                          for (const tc of effectiveToolCalls) {
+                              const toolName = tc.function?.name;
+                              let toolArgs = {};
+                              const rawArgStr = tc.function?.arguments || '{}';
+                              try { toolArgs = JSON.parse(rawArgStr); } catch(e) { console.error('[星月舱 Tool Use] ⚠️ arguments JSON 解析失败:', rawArgStr); toolArgs = {}; }
+                              toolArgs = prepareHistoryToolArgs(toolName, toolArgs, conversationMessages, retrievalPlan);
+                              
+                              console.log(`[星月舱 Tool Use] 🛠️ ${toolName}`, 'rawArgs:', rawArgStr, 'parsed:', toolArgs);
+                              
+                              // ★ v8.3.3 参数容错：模型可能用 shelf_type 而非 shelf
+                              if (toolName === 'vault_write' || toolName === 'vault_read') {
+                                  if (!toolArgs.shelf && toolArgs.shelf_type) toolArgs.shelf = toolArgs.shelf_type;
+                                  if (!toolArgs.shelf && toolArgs.shelfType) toolArgs.shelf = toolArgs.shelfType;
+                              }
+                              
+                              // 更新 UI 状态——"辰正在..."
+                              const toolLabel = toolName === 'vault_read' ? `📖 正在查阅${toolArgs.shelf ? '「' + toolArgs.shelf + '」书架' : '云端书房'}...` : 
+                                                 toolName === 'vault_write' ? `📮 正在写入${toolArgs.shelf ? '「' + toolArgs.shelf + '」' : ''}书架...` :
+                                                 toolName === 'file_scopes' ? '📁 正在核对已授权文件夹...' :
+                                                 toolName === 'file_list' ? '📂 正在浏览授权目录...' :
+                                                 toolName === 'file_stat' ? '📄 正在查看文件信息...' :
+                                                 toolName === 'file_search' ? '🔎 正在授权文件中搜索...' :
+                                                 toolName === 'file_read' ? '📖 正在读取授权文件...' :
+                                                 toolName === 'file_write_preview' ? '✍️ 正在准备文件写入预览...' :
+                                                 toolName === 'codex_delegate' ? '🧑‍💻 正在委托 Codex 工作室...' :
+                                                 toolName === 'memory_sources' ? '🗂️ 正在核对已登记的记忆资料范围...' :
+                                                 toolName === 'memory_search' ? '🧭 正在整理后的长期记忆中查找...' :
+                                                 toolName === 'memory_read' ? '📖 正在读取相关记忆卡...' :
+                                                 toolName === 'memory_evidence_search' ? '🔎 正在深层原始资料中核对凭据...' :
+                                                 toolName === 'memory_evidence_read' ? '🧾 正在读取凭据的相邻原文...' :
+                                                 toolName === 'web_search' ? '🌐 正在搜索公开网页...' :
+                                                 toolName === 'web_read' ? '🔗 正在阅读并核对网页...' :
+                                                 toolName === 'chrome_read_authorized_tab' ? '🪟 正在读取普通 Chrome 授权页面...' :
+                                                 toolName === 'browser_session' ? '🧭 正在打开星月舱专属浏览器...' :
+                                                 toolName === 'browser_read' ? '👁️ 正在读取当前登录页面...' :
+                                                 toolName === 'browser_elements' ? '🧩 正在识别当前页可操作元素...' :
+                                                 toolName === 'browser_click' ? '🖱️ 正在安全点击并重新读取页面...' :
+                                                 toolName === 'browser_tabs' ? '🗂️ 正在查看浏览器标签页...' :
+                                                 toolName === 'browser_navigate' ? '➡️ 正在浏览器中打开网页...' :
+                                                 toolName === 'browser_scroll' ? '↕️ 正在滚动查看网页...' :
+                                                 toolName === 'browser_back' ? '↩️ 正在返回上一页...' : `🛠️ ${toolName}...`;
+                              setActiveToolCalls(prev => [...prev, { id: tc.id, label: toolLabel }]);
+                              
+                              // 执行
+                              const result = await historyTurn.invoke(toolName, toolArgs, { toolCallId: tc.id, signal: requestController.signal });
+                              recordWebToolResult(webResearch, toolName, toolArgs, result);
+                              
+                              // 记录日志
+                              const presented = presentHostToolResult(toolName, result);
+                              toolCallLog.push({ name: toolName, args: toolArgs, result: presented.summary, rawResult: result, label: toolLabel, sources: presented.sources, sourceLayer: presented.sourceLayer });
+                              
+                              // 把结果喂回对话历史
+                              conversationMessages.push({
+                                  role: 'tool',
+                                  tool_call_id: tc.id,
+                                  content: result
+                              });
+                              
+                              // 清掉这个工具的 UI 状态
+                              setActiveToolCalls(prev => prev.filter(t => t.id !== tc.id));
+                          }
+
+                          // 如果柒柒要求“打开正文／多来源核对”，程序直接续读搜索候选。
+                          // 失败页（验证码、请稍候、空正文）不计数，并在有候选时继续换来源。
+                          for (let researchPass = 0; researchPass < 3; researchPass++) {
+                              const automaticWebReads = selectAutomaticWebReads(webResearch);
+                              if (automaticWebReads.length === 0) break;
+                              const automaticCalls = automaticWebReads.map((item, index) => ({
+                                  id: `auto-web-read-${Date.now()}-${round}-${researchPass}-${index}`,
+                                  type: 'function',
+                                  function: { name: 'web_read', arguments: JSON.stringify({ url: item.url, maxChars: 14000 }) }
+                              }));
+                              conversationMessages.push({ role: 'assistant', content: null, tool_calls: automaticCalls });
+                              for (let index = 0; index < automaticCalls.length; index++) {
+                                  const tc = automaticCalls[index];
+                                  const args = JSON.parse(tc.function.arguments);
+                                  const label = '🔗 正在阅读并核对网页...';
+                                  setActiveToolCalls(prev => [...prev, { id: tc.id, label }]);
+                                  const result = await executeToolCall('web_read', args, { toolCallId: tc.id });
+                                  recordWebToolResult(webResearch, 'web_read', args, result);
+                                  const presented = presentHostToolResult('web_read', result);
+                                  toolCallLog.push({ name: 'web_read', args, result: presented.summary, label, sources: presented.sources, sourceLayer: presented.sourceLayer });
+                                  conversationMessages.push({ role: 'tool', tool_call_id: tc.id, content: result });
+                                  setActiveToolCalls(prev => prev.filter(item => item.id !== tc.id));
+                              }
+                          }
+                          // 继续下一轮，让模型基于工具结果继续生成
+                          continue;
+                      }
+
+                      // 没有工具调用——这是最终回复，跳出循环
+                      if (requireNaturalBrowserAction && !naturalActionRecoveryAttempted
+                          && toolCallLog.some(item => item.name === 'browser_elements')
+                          && !toolCallLog.some(item => item.name === 'browser_click')) {
+                          naturalActionRecoveryAttempted = true;
+                          conversationMessages.push({
+                              role: 'system',
+                              content: '柒柒给的是自然页面操作目标，不是在索要元素编号。你已经取得真实元素清单但尚未执行动作。请根据她原本的目标选择语义匹配且低风险的元素，立即调用 browser_click；只有真实存在多个无法区分的同名目标时才询问她，禁止要求她抄写编号。'
+                          });
+                          continue;
+                      }
+                      break;
+                  }
+
+                  // 处理 <think> 标签
+                  const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
+                  if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
+                  if (!aiText && !reasoningText) aiText = "无回复";
+                  aiText = enforceFileWriteAnswer(enforceCodexDelegationAnswer(enforceAuthorizedFileAnswer(enforceNaturalBrowserAction(enforceAuthenticatedBrowserEvidence(enforceDedicatedBrowserInstructions(enforceChromeBridgeEvidence(enforceCurrentBrowserEvidence(aiText, requireCurrentBrowserRead, toolCallLog), requireChromeBridgeRead, toolCallLog), toolCallLog), toolCallLog), requireNaturalBrowserAction, toolCallLog, conversationMessages), conversationMessages, toolCallLog), conversationMessages, toolCallLog), conversationMessages, toolCallLog);
+                  aiText = await finalizeAssistantText(aiText, { sessionId: activeSessionId, messageCount: newHistory.length + 1, request: { payload: { ...payload, messages: conversationMessages }, url: endpointUrl, headers, signal: requestController.signal } });
+
+                  // 构建工具调用摘要（折叠展示在消息顶部）
+                  let toolCallSummary = '';
+                  if (toolCallLog.length > 0) {
+                      toolCallSummary = toolCallLog.map(t => t.label).join('\n');
+                  }
+
+                  const finalMsgs = [...newHistory, { 
+                      role: 'model', content: aiText, reasoningContent: reasoningText, timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: turnModelName,
+                      toolCalls: toolCallLog.length > 0 ? persistToolCalls(toolCallLog) : undefined,
+                      toolCallSummary: toolCallSummary || undefined,
+                      variants: [{ content: aiText, reasoningContent: reasoningText, modelName: turnModelName, timestamp: getTimestamp() }], currentVariantIndex: 0
+                  }];
+                  a5AssertTurn(requestController);
+                  streamSnapshot = finalMsgs;
+                  displayTurn(requestController, finalMsgs);
+                  setActiveToolCalls([]);
+                  cancelPendingTurnSave(requestController);
+                  try {
+                      const completedSession = {
+                          id: activeSessionId,
+                          title: '新对话',
+                          messages: finalMsgs,
+                          timestamp: Date.now()
+                      };
+                      await idbPutSessionSafe(completedSession);
+                      await resyncAfterRecoveredSessionSave(completedSession);
+                  } catch(e) { console.error('[星月舱] 非流式 tool-use flush 失败', e); }
+
+              } else if (!turnStreamOutput) {
+                  const response = await requestChatForTurn({ url: endpointUrl, headers, payload, signal: requestController.signal });
+                  const data = await response.json();
+                  const parsedMessage = a5ReadCompletedReply(data, requestController, { unified: useUnifiedChat });
+                  let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
+                  const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
+                  if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
+                  if (!aiText && !reasoningText) aiText = "无回复";
+                  aiText = await finalizeAssistantText(aiText, { sessionId: activeSessionId, messageCount: newHistory.length + 1, request: { payload, url: endpointUrl, headers, signal: requestController.signal } });
+                  const finalMsgs = [...newHistory, { 
+                      role: 'model', content: aiText, reasoningContent: reasoningText, timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: turnModelName,
+                      variants: [{ content: aiText, reasoningContent: reasoningText, modelName: turnModelName, timestamp: getTimestamp() }], currentVariantIndex: 0
+                  }];
+                  a5AssertTurn(requestController);
+                  streamSnapshot = finalMsgs;
+                  displayTurn(requestController, finalMsgs);
+                  // ★ 清掉 pending 的节流保存（即将做权威性同步 flush）
+                  cancelPendingTurnSave(requestController);
+                  // 强制 flush 完整会话到 IndexedDB
+                  try {
+                      // ★ 用 idbPutSessionSafe ——它内部强制保留数据库现有 title
+                      const completedSession = {
+                          id: activeSessionId,
+                          title: '新对话', // 占位 —— Safe 会用数据库里的真 title 替换
+                          messages: finalMsgs,
+                          timestamp: Date.now()
+                      };
+                      await idbPutSessionSafe(completedSession);
+                      await resyncAfterRecoveredSessionSave(completedSession);
+                  } catch(e) { console.error('[星月舱] 非流式 flush 失败', e); }
+              } else {
+                  // ★ 流式分支（暂不支持 tool use 循环——流式时不带 tools，回退到纯文本生成）
+                  // v8.1 再加流式 tool use 支持
+                  const streamPayload = { ...payload };
+                  if (streamPayload.tools) delete streamPayload.tools; // 流式暂不带工具
+                  const holdStreamingDraft = streamingToolFirstRequired(streamPayload.messages);
+                  const response = holdStreamingDraft ? null : await requestChatForTurn({ url: endpointUrl, headers, payload: streamPayload, signal: requestController.signal });
+                  const streamingPlaceholder = {
+                      role: 'model', content: '', reasoningContent: '', timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: turnModelName,
+                      variants: [{ content: '', reasoningContent: '', modelName: turnModelName, timestamp: getTimestamp() }], currentVariantIndex: 0
+                  };
+                  const fragment = await a5TrackStream(response, requestController, { hide: holdStreamingDraft, guard: streamSyncGuard });
+                  a5AssertTurn(requestController);
+                  let aiText = fragment.text;
+                  let reasoningText = fragment.reasoning;
+
+                  const searchResult = await resolveStreamingToolRequests({
+                      initialText: aiText, initialReasoning: reasoningText,
+                      basePayload: streamPayload, url: endpointUrl, headers, signal: requestController.signal
+                  });
+                  aiText = searchResult.text;
+                  reasoningText = searchResult.reasoning;
+                  let cleanedAiText = await finalizeAssistantText(aiText, { sessionId: activeSessionId, messageCount: newHistory.length + 1, request: { payload: streamPayload, url: endpointUrl, headers, signal: requestController.signal } });
+                  let finalDisplay = cleanedAiText;
+                  const thinkMatchFinal = cleanedAiText.match(/<think>([\s\S]*?)<\/think>/);
+                  if (thinkMatchFinal) { finalDisplay = cleanedAiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
+                  a5AssertTurn(requestController);
+                  const finalModel = commitStreamedMessageVariant(streamingPlaceholder, 0, finalDisplay, reasoningText, getTimestamp());
+                  finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
+                  finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(item => item.label).join('\n') : undefined;
+                  const finalMsgs = [...newHistory, finalModel];
+                  a5AssertTurn(requestController);
+                  streamSnapshot = finalMsgs;
+                  displayTurn(requestController, finalMsgs);
+                  // ★ 清掉 pending 的节流保存（即将做权威性同步 flush）
+                  cancelPendingTurnSave(requestController);
+                  // 完成快照先落本地，再按同一生成事务提交到主机；不会读
+                  // 一个可能仍滞后的 messagesRef，也不会把半成品送入队列。
+                  await syncCompletedStreamSession({
+                      id: activeSessionId,
+                      title: '新对话', // 占位 —— Safe 会用数据库里的真 title 替换
+                      messages: finalMsgs,
+                      timestamp: Date.now()
+                  }, streamSyncGuard);
+                  console.log('[星月舱] 流式结束已落盘', activeSessionId, '条数:', finalMsgs.length);
+              }
+              a5ForgetTurnDraft(activeSessionId);
+              a5MaybeNameFirstReply(activeSessionId, previousMessagesForTitle, streamSnapshot, route);
+          } catch (err) {
+              a5MarkTurnFailure(requestController, err, newHistory, streamSyncGuard);
+              streamSnapshot = null; // Incomplete drafts are never consumed by the continuity hook.
+          } finally {
+              abortStreamSyncGuard(streamSyncGuard);
+              finishWindowTurn(requestController);
+              const continuityMessages = streamSnapshot;
+              const continuityLast = continuityMessages?.at(-1);
+              if (continuityLast?.role === 'model' && String(continuityLast.content || '').trim()) {
+                  setTimeout(() => {
+                      if (chatAbortControllerRef.current || currentSessionIdRef.current !== activeSessionId || messagesRef.current !== continuityMessages) return;
+                      void ensureRollingContinuity(continuityMessages, { silent: true })
+                          .catch(reason => console.warn('[星月舱] 本轮滚动衔接暂未生成，将保留原游标重试', reason));
+                  }, 800);
+              }
+          }
+      } catch (setupError) {
+          a5MarkTurnFailure(requestController, setupError, [], null);
+      } finally {
+          finishWindowTurn(requestController);
+      }
+  };
+
   var handleStopGeneration = function handleStopGeneration() {
     var _activeTurnRef$curren10, _chatAbortControllerR;
     if (((_activeTurnRef$curren10 = activeTurnRef.current) === null || _activeTurnRef$curren10 === void 0 ? void 0 : _activeTurnRef$curren10.sessionId) !== currentSessionIdRef.current) return;
@@ -15451,11 +14144,9 @@ function App() {
   });
   var visibleSessions = desktopBridgeAvailable && sessionListView === 'archived' ? archivedSessions : dailySessions;
   var handleKeyDown = function handleKeyDown(e) {
-    if (isLoading) return;
-    if (e.key === 'Enter' && !isMobile && !e.shiftKey) {
-      e.preventDefault();
-      handleSend();
-    }
+    if (!a5ComposerShouldSend(e, { isMobile, isLoading, composing: a5Composing.current })) return;
+    e.preventDefault();
+    void handleSend();
   };
   return /*#__PURE__*/React.createElement(AppShell, {
     mobileView: mobileView
@@ -15537,35 +14228,10 @@ function App() {
     className: "text-xs rounded-lg px-3 py-2 border bg-yellow-50 border-yellow-200 text-yellow-700"
   }, pendingBackup.warnings.join('；')), /*#__PURE__*/React.createElement("div", {
     className: "text-xs rounded-lg px-3 py-2 border ".concat(pendingBackup.data.containsSecrets === true || countConfiguredSecrets(pendingBackup.data.config || {}) > 0 ? 'bg-amber-50 border-amber-200 text-amber-700' : 'bg-gray-50 border-gray-200 text-gray-500')
-  }, pendingBackup.data.containsSecrets === true || countConfiguredSecrets(pendingBackup.data.config || {}) > 0 ? "\uD83D\uDD11 \u68C0\u6D4B\u5230".concat(pendingBackup.data.packageType === 'device-transfer' ? '设备迁移包' : '旧版全量备份', "\uFF0C\u5176\u4E2D\u5305\u542B ").concat(countConfiguredSecrets(pendingBackup.data.config || {}), " \u9879 Key \u914D\u7F6E\uFF0C\u786E\u8BA4\u540E\u4F1A\u4E00\u5E76\u6062\u590D\u3002") : '这是不含 Key 的旧版备份；导入时会保留当前设备已经填写的 Key。'), /*#__PURE__*/React.createElement("div", {
-    className: "flex flex-col gap-3"
-  }, /*#__PURE__*/React.createElement("button", {
-    onClick: function onClick() {
-      return executeRestore('merge');
-    },
-    className: "w-full text-left p-4 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-xl transition-colors border border-blue-200"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "font-semibold text-sm flex items-center gap-2"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "RefreshCw",
-    size: 16
-  }), " \u667A\u80FD\u5408\u5E76 (\u63A8\u8350)"), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs mt-1.5 opacity-80 leading-relaxed"
-  }, "\u4FDD\u7559\u5F53\u524D\u8BBE\u5907\u4E0A\u7684\u8BB0\u5F55\uFF0C\u53EA\u5C06\u5907\u4EFD\u4E2D\u591A\u51FA\u6765\u7684\u5BF9\u8BDD\u548C\u8BB0\u5FC6\u6DFB\u52A0\u8FDB\u6765\u3002")), /*#__PURE__*/React.createElement("button", {
-    onClick: function onClick() {
-      return executeRestore('overwrite');
-    },
-    className: "w-full text-left p-4 bg-red-50 hover:bg-red-100 text-red-700 rounded-xl transition-colors border border-red-200"
-  }, /*#__PURE__*/React.createElement("div", {
-    className: "font-semibold text-sm flex items-center gap-2"
-  }, /*#__PURE__*/React.createElement(Icon, {
-    name: "Trash2",
-    size: 16
-  }), " \u5B8C\u5168\u8986\u76D6"), /*#__PURE__*/React.createElement("div", {
-    className: "text-xs mt-1.5 opacity-80 leading-relaxed"
-  }, "\u7528\u5907\u4EFD\u4E2D\u7684\u8BBE\u7F6E\u3001\u804A\u5929\u3001\u8BB0\u5FC6\u548C\u5065\u5EB7\u8BB0\u5F55\u66FF\u6362\u5F53\u524D\u7248\u672C\uFF1B\u6267\u884C\u524D\u4ECD\u53EF\u53D6\u6D88\u3002")))), /*#__PURE__*/React.createElement("div", {
+  }, pendingBackup.data.containsSecrets === true || countConfiguredSecrets(pendingBackup.data.config || {}) > 0 ? "\uD83D\uDD11 \u68C0\u6D4B\u5230".concat(pendingBackup.data.packageType === 'device-transfer' ? '设备迁移包' : '旧版全量备份', "\uFF0C\u5176\u4E2D\u5305\u542B ").concat(countConfiguredSecrets(pendingBackup.data.config || {}), " \u9879 Key \u914D\u7F6E\uFF0C\u786E\u8BA4\u540E\u4F1A\u4E00\u5E76\u6062\u590D\u3002") : '这是不含 Key 的旧版备份；导入时会保留当前设备已经填写的 Key。'), renderA4RestorePanel()), /*#__PURE__*/React.createElement("div", {
     className: "p-4 bg-gray-50 flex justify-end"
   }, /*#__PURE__*/React.createElement("button", {
+    disabled: a4RestoreUi.busy,
     onClick: function onClick() {
       return setPendingBackup(null);
     },
@@ -15991,7 +14657,7 @@ function App() {
       var createdMs = null;
 
       // 1. 优先 createdAt
-      if (Number.isFinite(session.createdAt)) createdMs = session.createdAt;
+      createdMs = a4SessionCreation.knownSessionCreatedAt(session);
 
       // 2. fallback: session.id（Date.now() 字符串形式）
       if (!createdMs) {
@@ -16889,7 +15555,7 @@ function App() {
     onClear: clearPendingTextAttachment,
     onRetry: retryPendingTextAttachment,
     onStop: stopPendingTextAttachmentRead
-  })), /*#__PURE__*/React.createElement("div", {
+  })), a5RenderTurnDraft(), /*#__PURE__*/React.createElement("div", {
     className: "xy-chat-composer mc-chat-composer bg-gray-100 hover:bg-gray-200/70 focus-within:bg-white focus-within:shadow-md focus-within:ring-1 focus-within:ring-gray-300 rounded-[24px] flex items-end p-2 pl-4 pr-3 transition-all duration-200 relative",
     role: "group",
     "aria-label": "\u6D88\u606F\u7F16\u8F91\u5668"
@@ -16925,6 +15591,8 @@ function App() {
     onBlur: function onBlur() {
       return setChatInputFocused(false);
     },
+    onCompositionStart: () => { a5Composing.current = true; },
+    onCompositionEnd: () => { a5Composing.current = false; },
     onKeyDown: handleKeyDown,
     placeholder: "\u661F\u6708\u4EA4\u8F89\u2728......",
     className: "mc-chat-input bg-transparent border-0 focus:ring-0 text-gray-800 flex-1 resize-none py-3 max-h-32 min-h-[44px] outline-none placeholder:text-gray-400 text-base",
@@ -19484,7 +18152,7 @@ function App() {
     className: "hidden",
     accept: ".json",
     onChange: handleRestoreBackup
-  }))), /*#__PURE__*/React.createElement("div", {
+  })), renderA4SavedHealthVersions()), /*#__PURE__*/React.createElement("div", {
     className: "border-t border-gray-100"
   }), /*#__PURE__*/React.createElement("div", {
     className: "bg-purple-50 border border-purple-100 rounded-xl p-4"

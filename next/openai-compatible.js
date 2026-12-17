@@ -10,6 +10,20 @@
 
     const normalizeBaseUrl = (value) => (value || '').trim().replace(/\/$/, '');
 
+
+    // Run before clearing a composer or allocating a chat turn.
+    const validateChatConfiguration = (config = {}) => {
+        if (!String(config.apiKey || '').trim()) return '请先配置 API Key';
+        const baseUrl = String(config.baseUrl || '').trim();
+        if (!baseUrl) return '请先配置 API Base URL';
+        try {
+            const url = new URL(baseUrl);
+            if (!/^https?:$/.test(url.protocol) || !url.hostname) return '请填写有效的 API Base URL（http 或 https）';
+        } catch (_) { return '请填写有效的 API Base URL（http 或 https）'; }
+        if (!String(config.model || '').trim()) return '请先配置模型';
+        return '';
+    };
+
     const fetchModels = async ({ baseUrl, apiKey }) => {
         const normalizedUrl = normalizeBaseUrl(baseUrl);
         if (!normalizedUrl) throw new Error('请先填写 API Base URL');
@@ -152,6 +166,7 @@
 
     window.XingyueOpenAI = {
         normalizeBaseUrl,
+        validateChatConfiguration,
         fetchModels,
         createPreset,
         applyPreset,
