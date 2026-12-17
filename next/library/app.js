@@ -1,5 +1,5 @@
-import { renderReadableContent } from './content-format.js?v=phone-r22';
-import { request as apiRequest } from './transport.js?v=phone-r22';
+import { renderReadableContent } from './content-format.js?v=phone-r23';
+import { request as apiRequest } from './transport.js?v=phone-r23';
 
 const $ = id => document.getElementById(id);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

@@ -91,12 +91,21 @@
             .map(part => String(part.text || '')).join('')
         : typeof content === 'string' ? content : '';
 
+    // A final response can carry the complete assistant message instead of deltas.
+    // Do not mix tool arguments or internal reasoning into the visible answer.
+    const responseText = data => {
+        const result = data?.response ?? data;
+        const blocks = Array.isArray(result?.output) ? result.output : [];
+        return textFromContent(result?.output_text) || blocks
+            .filter(b => b?.type === 'message' && (!b.role || b.role === 'assistant'))
+            .map(b => textFromContent(b.content)).join('');
+    };
     const readMessage = (data) => {
         const error = chatFrameError(data);
         if (error) throw streamError('A5_RESPONSE_ERROR', error);
         const message = data?.choices?.[0]?.message;
         return {
-            content: textFromContent(message?.content ?? data?.content ?? data?.output_text),
+            content: textFromContent(message?.content) || textFromContent(data?.content ?? data?.message?.content) || responseText(data),
             reasoningContent: message?.reasoning_content || '',
             message,
             finishReason: data?.choices?.[0]?.finish_reason || data?.stop_reason || ''
@@ -219,11 +228,18 @@
         const decoder = new TextDecoder('utf-8');
         let buffer = '', event = '', incomplete = '', text = '', reasoning = '';
         let ended = false, terminal = false, exhausted = false, usage = {};
+        // A relay can emit an empty end marker before the text on the same body.
+        // Keep reading that response until actual EOF or a valid end with visible text.
+        // No retry, sleep or additional request. Abort and real errors remain immediate.
+        const markEnd = () => {
+            terminal = true;
+            ended = !!text.replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, '').trim();
+        };
         const consume = line => {
             line = line.trimStart();
             if (!line) {
                 if (incomplete) throw streamError(event === 'error' ? 'A5_STREAM_ERROR' : 'A5_STREAM_INTERRUPTED', '无法读取流式回应');
-                if (/^(done|message_stop|response\.completed)$/.test(event)) ended = true;
+                if (/^(done|message_stop|response\.completed)$/.test(event)) markEnd();
                 if (event === 'error') throw streamError('A5_STREAM_ERROR', '服务返回了错误');
                 event = '';
                 return;
@@ -235,7 +251,7 @@
             const content = (incomplete ? incomplete + '\n' : '') + row;
             if (content.trim() === '[DONE]') {
                 if (event === 'error') throw streamError('A5_STREAM_ERROR', '服务返回了错误');
-                incomplete = ''; ended = true; return;
+                incomplete = ''; markEnd(); return;
             }
             if (!content.trim()) return;
             let data;
@@ -253,17 +269,20 @@
                 throw tagPartial(streamError('A5_STREAM_ERROR', error), text + (typeof latest === 'string' ? latest : partialReply(data)));
             }
             const delta = readTextDelta(data,event);
+            const priorText = text;
             if (delta.content) text += delta.content;
-            else if (!text) {
-                const snapshot = data?.choices?.[0]?.message?.content ?? (data?.type==='response.output_text.done'?data.text:undefined);
-                text=textFromContent(snapshot);
-            }
+            const snapshot = textFromContent(data?.choices?.[0]?.message?.content)
+                || (data?.type === 'response.output_text.done' ? textFromContent(data.text) : '')
+                || responseText(data);
+            // Only extend a partial prefix. Do not duplicate repeated snapshots.
+            if (snapshot && snapshot.startsWith(text)) text = snapshot;
+            if (text !== priorText) terminal = false;
             if (delta.reasoningContent) reasoning += delta.reasoningContent;
-            if (delta.content || delta.reasoningContent) onProgress?.({ text, reasoning });
+            if (text !== priorText || delta.reasoningContent) onProgress?.({ text, reasoning });
             const invalid = explicitFinishError(data);
             if (invalid) throw tagPartial(streamError(invalid.code, invalid.message), text);
             terminal = classifyFinish(finishMarker(data)).terminal || terminal;
-            if (/^(done|message_stop|response\.completed)$/.test(String(data?.type || event))) ended = true;
+            if (/^(done|message_stop|response\.completed)$/.test(String(data?.type || event))) markEnd();
         };
         const readNext = () => {
             if (!signal) return reader.read();

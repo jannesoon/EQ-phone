@@ -1273,7 +1273,7 @@ var BUBBLE_COLORS = [{
   bg: '#dcfce7',
   hover: '#bbf7d0'
 }];
-var UPDATE_VERSION = "v9.0.0-preview.5";
+var UPDATE_VERSION = "v9.0.0-preview.6";
 // ============================================
 
 // ================= IndexedDB 工具层（用于聊天记录，突破 localStorage 5MB 限制）=================
@@ -7662,17 +7662,7 @@ const a4RollbackRef = useRef(null);
   const a5ComposerShouldSend = window.XingyueChatClient.shouldSubmitComposer;
   const a5Composing = useRef(false);
   const a5PreflightRef = useRef(null);
-            const a5DiaryForTurn = async (client, connected, entries) => {
-                let timer;
-                try {
-                    return await Promise.race([Promise.resolve().then(()=>client.readLatestDiaries()),
-                        new Promise((resolve,reject)=>{timer=setTimeout(()=>{
-                            if (connected && Array.isArray(entries)) resolve({entries});
-                            else reject(new Error('可选日记读取超时'));
-                        },900);})]);
-                } finally {clearTimeout(timer);}
-            };
-  const a5HostForegroundEpoch = useRef(0);
+            const a5HostForegroundEpoch = useRef(0);
   const a5ComposerSnapshotRef = useRef(null);
   a5ComposerSnapshotRef.current = { input, attachments };
   const a5TurnDraftKey = 'xingyue_turn_drafts_a5_v1';
@@ -11097,27 +11087,7 @@ const renderA4SavedHealthVersions = () => {
             hostDiaryAvailable = localAgentStatus.state === 'online' && ((_window$XingyueAgentC20 = window.XingyueAgentClient) === null || _window$XingyueAgentC20 === void 0 ? void 0 : _window$XingyueAgentC20.createRecentLifeClient);
             phoneDiaryAvailable = mobileDiaryConnected;
             diaryPromptEntries = vaultRecentDiaryCandidates;
-            if (!(mobileDiaryClient && !hostDiaryAvailable)) {
-              _context66.next = 36;
-              break;
-            }
-            _context66.prev = 22;
-            _context66.next = 25;
-            return a5DiaryForTurn(mobileDiaryClient, mobileDiaryConnected, vaultRecentDiaryCandidates);
-          case 25:
-            current = _context66.sent;
-            phoneDiaryAvailable = true;
-            diaryPromptEntries = current.entries.slice(0, 24);
-            setVaultRecentDiaryCandidates(diaryPromptEntries);
-            setMobileDiaryConnected(true);
-            _context66.next = 36;
-            break;
-          case 32:
-            _context66.prev = 32;
-            _context66.t0 = _context66["catch"](22);
-            phoneDiaryAvailable = false;
-            setMobileDiaryConnected(false);
-          case 36:
+            // The refresh effect owns the diary cache. No network dependency on send.
             diaryAutonomyPrompt = (hostDiaryAvailable || phoneDiaryAvailable || supabaseClient && supabaseStatus === 'connected') && window.XingyueDiaryIntent ? window.XingyueDiaryIntent.createPrompt(diaryPromptEntries) : '';
             memoryCandidatePrompt = window.XingyueMemoryCandidateIntent ? window.XingyueMemoryCandidateIntent.prompt((portableWorldbook === null || portableWorldbook === void 0 || (_portableWorldbook$cu3 = portableWorldbook.current) === null || _portableWorldbook$cu3 === void 0 ? void 0 : _portableWorldbook$cu3.modules) || []) : '';
             intentMessagesForTurn = messagesForIntent(newMessages);
@@ -11315,7 +11285,7 @@ const renderA4SavedHealthVersions = () => {
           case "end":
             return _context66.stop();
         }
-      }, _callee65, null, [[22, 32]]);
+      }, _callee65, null);
     }));
     return function generatePayload(_x56) {
       return _ref90.apply(this, arguments);
