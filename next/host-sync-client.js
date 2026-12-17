@@ -230,7 +230,7 @@
 
     const flushQueue = async () => {
         if (Date.now() < syncSuspendedUntil) return state;
-        if (!isLocalWriter()) return publish({ state: 'readonly', label: `主机数据：当前由${state.writer?.type === 'desktop' ? '电脑' : '手机'}继续`, reason: '如需在本设备发送，请先同步最新消息并完成交接' });
+        if (!isLocalWriter()) return publish({ state: 'readonly', label: (state.writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), reason: '如需在本设备发送，请先同步最新消息并完成交接' });
         if (!queue) return publish({ state: 'offline', label: '主机数据：当前浏览器不支持离线队列', reason: 'IndexedDB 队列模块未加载' });
         if (flushing) return flushing;
         flushing = (async () => {
@@ -281,7 +281,7 @@
                         } catch (_) {}
                     }
                     if (response.status === 423 && response.data?.writerRequired) {
-                        return publish({ state: 'readonly', label: `主机数据：当前由${response.data.writer?.type === 'desktop' ? '电脑' : '手机'}继续`, writer: response.data.writer || state.writer, reason: response.data.error || '请先完成设备交接' });
+                        return publish({ state: 'readonly', label: (response.data.writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), writer: response.data.writer || state.writer, reason: response.data.error || '请先完成设备交接' });
                     }
                 }
                 if (response.status === 400 && response.data?.error === '同一同步操作编号携带了不同内容') {
@@ -316,7 +316,7 @@
             if (!pendingCount) offlineContinuationActive = false;
             if (conflictCount) return publish({ state: 'conflict', label: `主机数据：离线内容已保留 · 有 ${conflictCount} 个分叉待确认`, pendingCount, conflictCount, lastSavedAt: completed ? new Date().toISOString() : state.lastSavedAt });
             if (pendingCount) return state;
-            return publish({ state: 'saved', label: completed ? `主机数据：补传完成（${completed} 项）` : '主机数据：已保存', pendingCount: 0, conflictCount: 0, lastSavedAt: new Date().toISOString(), reason: '' });
+            return publish({ state: 'saved', label: completed ? `主机数据：补传完成（${completed} 项）` : '主机队列已传完', pendingCount: 0, conflictCount: 0, lastSavedAt: new Date().toISOString(), reason: '' });
         })().catch(async error => {
             const pendingCount = await queueOperation(() => queue.pendingCount(), '统计待补传内容').catch(() => state.pendingCount || 0);
             return publish({ state: 'queued', label: `主机数据：已保留 ${pendingCount} 项待重试`, pendingCount, reason: error?.message || '补传意外中断' });
@@ -336,7 +336,7 @@
                 });
                 return null;
             }
-            publish({ state: 'readonly', label: `主机数据：当前由${state.writer?.type === 'desktop' ? '电脑' : '手机'}继续`, reason: '本设备的本地内容不会回写主机，直到明确交接' });
+            publish({ state: 'readonly', label: (state.writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), reason: '本设备的本地内容不会回写主机，直到明确交接' });
             return null;
         }
         if (!queue) {
@@ -434,10 +434,10 @@
             if (pendingBeforeStatus > 0 && isLocalWriter()) return flushQueue();
             const conflictCount = Math.max(Number(response.data.sync?.conflictCount || 0), queue?.getConflicts().length || 0);
             if (conflictCount) return publish({ state: 'conflict', label: `主机数据：有 ${conflictCount} 个冲突待确认`, conflictCount, pendingCount: 0 });
-            if (!isLocalWriter()) return publish({ state: 'readonly', label: `主机数据：当前由${writer?.type === 'desktop' ? '电脑' : '手机'}继续`, writer, pendingCount: 0, conflictCount: 0, reason: '点击交接按钮后才会在本设备继续写入' });
+            if (!isLocalWriter()) return publish({ state: 'readonly', label: (writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), writer, pendingCount: 0, conflictCount: 0, reason: '点击交接按钮后才会在本设备继续写入' });
             return publish(response.data.sync?.saved
-                ? { state: 'saved', label: `主机数据：已保存 · 当前在${localRole === 'desktop' ? '电脑' : '手机'}继续`, writer, lastSavedAt: response.data.sync.lastSavedAt, pendingCount: 0, conflictCount: 0, reason: '' }
-                : { state: 'idle', label: `主机数据：等待保存 · 当前在${localRole === 'desktop' ? '电脑' : '手机'}继续`, writer, lastSavedAt: null, pendingCount: 0, conflictCount: 0, reason: '' });
+                ? { state: 'saved', label: `主机已保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: response.data.sync.lastSavedAt, pendingCount: 0, conflictCount: 0, reason: '' }
+                : { state: 'idle', label: `等待保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: null, pendingCount: 0, conflictCount: 0, reason: '' });
         } catch (error) {
             return publish({ state: 'offline', label: '主机数据：等待主机恢复', reason: error?.message || '主机暂不可用' });
         }

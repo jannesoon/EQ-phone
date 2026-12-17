@@ -1273,7 +1273,7 @@ var BUBBLE_COLORS = [{
   bg: '#dcfce7',
   hover: '#bbf7d0'
 }];
-var UPDATE_VERSION = "v9.0.0-preview.3";
+var UPDATE_VERSION = "v9.0.0-preview.4";
 // ============================================
 
 // ================= IndexedDB 工具层（用于聊天记录，突破 localStorage 5MB 限制）=================
@@ -7662,6 +7662,16 @@ const a4RollbackRef = useRef(null);
   const a5ComposerShouldSend = window.XingyueChatClient.shouldSubmitComposer;
   const a5Composing = useRef(false);
   const a5PreflightRef = useRef(null);
+            const a5DiaryForTurn = async (client, connected, entries) => {
+                let timer;
+                try {
+                    return await Promise.race([Promise.resolve().then(()=>client.readLatestDiaries()),
+                        new Promise((resolve,reject)=>{timer=setTimeout(()=>{
+                            if (connected && Array.isArray(entries)) resolve({entries});
+                            else reject(new Error('可选日记读取超时'));
+                        },900);})]);
+                } finally {clearTimeout(timer);}
+            };
   const a5HostForegroundEpoch = useRef(0);
   const a5ComposerSnapshotRef = useRef(null);
   a5ComposerSnapshotRef.current = { input, attachments };
@@ -7680,7 +7690,13 @@ const a4RollbackRef = useRef(null);
       } catch (_) { /* Keep this page's draft if tab storage is unavailable. */ }
   }, [a5TurnDrafts]);
 
-  const a5ForgetTurnDraft = sessionId => {
+  const [a5WaitingRoute,a5SetWaitingRoute] = useState(null);
+            const [a5LongWait,a5SetLongWait] = useState(null);
+            const a5RequireBody = value => {
+                if (typeof value !== 'string' || !value.trim()) throw Object.assign(new Error('没有收到正文'),{code:'A5_STREAM_EMPTY'});
+                return value;
+            };
+            const a5ForgetTurnDraft = sessionId => {
       const key = String(sessionId ?? '');
       a5SetTurnDrafts(previous => {
           if (!previous.has(key)) return previous;
@@ -7717,7 +7733,6 @@ const a4RollbackRef = useRef(null);
       || typeof error?.partial === 'string' || /^(A5_|UNIFIED_NETWORK|UNIFIED_EMPTY_CONTENT)/.test(String(error?.code || '')));
   const a5MaybeNameFirstReply = (sessionId, previous, complete, route) => {
       if (!window.XingyueTitleGenerator || !sessionId || !Array.isArray(complete)) return;
-      if (previous.some(message => message?.role === 'model')) return;
       const reply = complete.at(-1);
       const text = String(reply?.content || '').trim();
       if (reply?.role !== 'model' || !text || text === '无回复') return;
@@ -7731,7 +7746,7 @@ const a4RollbackRef = useRef(null);
       if (/application\/(?:[a-z0-9.+-]*\+)?json/i.test(response?.headers?.get?.('content-type') || '')) {
           const parsed = a5ReadCompletedReply(await response.json(), controller, { hide });
           a5AssertTurn(controller);
-          if (!String(parsed.content || '').trim() && !String(parsed.reasoningContent || '').trim()) {
+          if (!String(parsed.content || '').trim()) {
               throw Object.assign(new Error('已收到回复，但没有正文'), { code: 'A5_STREAM_EMPTY' });
           }
           return { text: parsed.content, reasoning: parsed.reasoningContent };
@@ -7754,15 +7769,10 @@ const a4RollbackRef = useRef(null);
       const list = Array.isArray(history) ? history : [];
       const lastUser = [...list].reverse().find(item => item?.role === 'user');
       if (!lastUser) return '';
-      if (lastUser.id !== undefined && lastUser.id !== null && String(lastUser.id)) {
-          return JSON.stringify([list.filter(item => item?.role === 'user').length, String(lastUser.id)]);
-      }
-      // Legacy windows may have no message id. Fingerprint instead of retaining a second
-      // copy of the draft's original input (which can include attachments) in tab storage.
       const content = String(lastUser.content || '');
       let hash = 2166136261;
       for (let i = 0; i < content.length; i++) hash = Math.imul(hash ^ content.charCodeAt(i), 16777619);
-      return JSON.stringify([list.filter(item => item?.role === 'user').length, String(lastUser.timestampRaw ?? lastUser.timestamp ?? ''), content.length, hash >>> 0]);
+      return JSON.stringify([list.filter(item => item?.role === 'user').length, String(lastUser.id ?? ''), String(lastUser.timestampRaw ?? lastUser.timestamp ?? ''), content.length, hash >>> 0]);
   };
   const a5MarkTurnFailure = (controller, failure, retryHistory, guard) => {
       abortStreamSyncGuard(guard);
@@ -7782,7 +7792,7 @@ const a4RollbackRef = useRef(null);
               GEMINI_CHAT_TITLE_YIELD_TIMEOUT: '主机尚未结束后台取名，消息未送入模型，可稍后重试',
               GEMINI_CHAT_ADMISSION_TIMEOUT: '主机尚未确认请求占用，消息未送入模型，可稍后重试',
               GEMINI_CHAT_BUSY: '主机已有聊天正在生成，没有重复送出消息',
-              A5_STREAM_EMPTY: '没有收到可显示的回复'
+              A5_STREAM_EMPTY: '这次没有收到正文'
           }[failure?.code] || '请求未完成');
       const stamp = a5RetryStamp(retryHistory);
       const key = String(turn.sessionId ?? '');
@@ -7790,21 +7800,29 @@ const a4RollbackRef = useRef(null);
           a5SetTurnDrafts(previous => {
               const prior = previous.get(key);
               const keptText = text || (stamp && prior?.stamp === stamp ? String(prior.text || '') : '');
-              return new Map(previous).set(key, { text: keptText, reason, stopped, stamp });
+              return new Map(previous).set(key, { text: keptText, reason, stopped, stamp, tail: retryHistory?.at(-1)?.role, empty: failure?.code === 'A5_STREAM_EMPTY' });
           });
       }
       if (currentSessionIdRef.current === turn.sessionId) {
-          const message = reason + (text ? '。已保留半句草稿。' : '。未保存失败回复。');
-          setError(stopped ? null : message);
-          showToast(message);
-      }
-  };
-  const a5ResolveRoute = async ({ video = null, remember = false } = {}) => {
+                    // One prompt next to the affected turn. Edits stay in the editor.
+                    if (!key || (!text && !stamp)) setError(stopped ? null :
+                        reason + (editingMessageIndex !== null ? '。原消息未改动，编辑内容还在。' : '。请检查连接后再试。'));
+                }
+            };
+            const a5StatusForTurn = () => {
+                if (a5WaitingRoute && a5WaitingRoute.id === currentSessionId) return '正在确认聊天通道…';
+                if (!visibleLoading || activeTurnRef.current?.replyCommitted) return '';
+                if (a5LiveReply?.sessionId === currentSessionId && a5LiveReply.text) return '';
+                if (a5LongWait === chatAbortControllerRef.current && a5LongWait) return '还在等回复，可以停止，不用重复发送。';
+                return '正在读取与思考...';
+            };
+            const a5ResolveRoute = async ({ video = null, remember = false } = {}) => {
       if (a5PreflightRef.current || chatAbortControllerRef.current) return null;
       const lease = {};
       const sourceId = currentSessionIdRef.current;
       const nav = navigationRef.current;
       a5PreflightRef.current = lease;
+                const routeTimer=setTimeout(()=>{if(a5PreflightRef.current===lease) a5SetWaitingRoute({id:sourceId});},250);
       let status = null, useUnifiedChat = false, fallback = false, directError = '', blocked = '';
       try {
           const dedicatedVideo = Boolean(video?.file && isUnifiedVideoMode());
@@ -7851,26 +7869,31 @@ const a4RollbackRef = useRef(null);
           }
           return null;
       } finally {
-          if (a5PreflightRef.current === lease) a5PreflightRef.current = null;
+          clearTimeout(routeTimer); if (a5PreflightRef.current === lease) {a5PreflightRef.current = null; a5SetWaitingRoute(null);}
       }
   };
 
   const a5RenderTurnDraft = () => {
       const key = String(currentSessionId ?? '');
       const live = a5LiveReply && a5LiveReply.sessionId === currentSessionId && a5OwnsTurn(a5LiveReply.controller) ? a5LiveReply : null;
-      if (live && (live.text || live.reasoning)) {
-          return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-white/90 p-3 text-sm text-gray-700', 'aria-label': '正在生成的临时回复' },
-              live.reasoning ? React.createElement('details', { className: 'mb-1' },
-                  React.createElement('summary', null, '思考中'),
-                  React.createElement('p', { className: 'whitespace-pre-wrap' }, live.reasoning)) : null,
-              live.text ? React.createElement('p', { className: 'max-h-44 overflow-y-auto whitespace-pre-wrap break-words' }, live.text) : null
-          );
-      }
-      const failed = a5TurnDrafts.get(key);
-      if (!failed || visibleLoading) return null;
+      if (live && live.text && visibleLoading && !activeTurnRef.current?.replyCommitted) {
+                    return React.createElement('div',{className:'xy-reply-in-progress', 'aria-label':'正在回复',
+                        style:{whiteSpace:'pre-wrap',overflowWrap:'anywhere',lineHeight:1.85,padding:'4px 2px 12px',maxWidth:'100%'}},live.text);
+                }
+                const failed = a5TurnDrafts.get(key);
+      if (!failed || visibleLoading || (editingMessageIndex !== null && !failed.text)) return null;
       const buttonStyle = 'rounded bg-white px-2 py-1 text-xs text-gray-700 disabled:opacity-40';
-      const retryable = Boolean(failed.stamp && failed.stamp === a5RetryStamp(messages));
-      return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-amber-50 p-3 text-sm', 'aria-label': '未完成的回复草稿' },
+      const retryable = Boolean(failed.stamp && failed.stamp === a5RetryStamp(messages) && (failed.tail ? messages.at(-1)?.role === failed.tail : messages.at(-1)?.role !== 'model'));
+      if (!failed.text) {
+                    if (!retryable) return null;
+                    return React.createElement('div',{role:'status','aria-label':'回复状态',
+                        style:{display:'flex',alignItems:'center',gap:'10px',flexWrap:'wrap',fontSize:'13px',margin:'4px 0 12px',color:'inherit'}},
+                        React.createElement('span',null,failed.reason),
+                        React.createElement('button',{type:'button',className:buttonStyle,disabled:isLoading,
+                            onClick:()=>{if (currentSessionIdRef.current===currentSessionId && failed.stamp===a5RetryStamp(messagesRef.current)) void handleRegenerate({plainRetry:failed.empty===true});}},'重试回复'),
+                        React.createElement('button',{type:'button',className:buttonStyle,onClick:()=>a5ForgetTurnDraft(currentSessionId)},'收起'));
+                }
+                return React.createElement('div', { className: 'mx-2 mb-2 rounded-xl bg-amber-50 p-3 text-sm', 'aria-label': '未完成的回复草稿' },
           React.createElement('strong', null, failed.reason + (failed.text ? ' · 未保存到聊天' : '')),
           failed.text ? React.createElement('p', { className: 'max-h-36 overflow-y-auto whitespace-pre-wrap break-words' }, failed.text) : null,
           React.createElement('div', { className: 'mt-2 flex flex-wrap gap-2' },
@@ -7888,7 +7911,8 @@ const a4RollbackRef = useRef(null);
     _useState200 = _slicedToArray(_useState199, 2),
     generatingSessionId = _useState200[0],
     setGeneratingSessionId = _useState200[1];
-  var visibleLoading = isLoading && generatingSessionId === currentSessionId;
+  useEffect(()=>{if(!a5LiveReply?.text||a5LiveReply.sessionId!==currentSessionId||showScrollDown)return;const el=messagesContainerRef.current;if(el)el.scrollTop=el.scrollHeight;},[a5LiveReply,currentSessionId,showScrollDown]);
+            var visibleLoading = isLoading && generatingSessionId === currentSessionId;
   var beginWindowTurn = function beginWindowTurn(sessionId, controller) {
     chatAbortControllerRef.current = controller;
     activeTurnRef.current = {
@@ -7896,7 +7920,8 @@ const a4RollbackRef = useRef(null);
       controller: controller,
       snapshot: null
     };
-    setGeneratingSessionId(sessionId);
+    activeTurnRef.current.waitTimer=setTimeout(()=>{if(a5OwnsTurn(controller)&&!activeTurnRef.current?.replyCommitted)a5SetLongWait(controller);},12000);
+                setGeneratingSessionId(sessionId);
     setIsLoading(true);
     setError(null);
   };
@@ -7906,6 +7931,7 @@ const a4RollbackRef = useRef(null);
     var turn = activeTurnRef.current;
     if (!turn || turn.controller !== controller || chatAbortControllerRef.current !== controller) return;
     turn.snapshot = snapshot;
+                if(snapshot?.at(-1)?.role==='model' && snapshot.at(-1).content){turn.replyCommitted=true;clearTimeout(turn.waitTimer);a5SetLiveReply(null);a5SetLongWait(null);}
     if (currentSessionIdRef.current !== turn.sessionId) return;
     messagesRef.current = snapshot;
     setMessages(snapshot);
@@ -7930,7 +7956,8 @@ const a4RollbackRef = useRef(null);
         });
       });
     }
-    a5SetLiveReply(previous => previous?.controller === controller ? null : previous);
+    clearTimeout(turn.waitTimer); a5SetLongWait(null);
+                a5SetLiveReply(previous => previous?.controller === controller ? null : previous);
     activeTurnRef.current = null;
     chatAbortControllerRef.current = null;
     setGeneratingSessionId(null);
@@ -8273,10 +8300,7 @@ const a4RollbackRef = useRef(null);
           var currentSession = updatedSessions[existingSessionIndex];
           // ★ 标题保护：existing 已存在 title 时绝对不动它（柒柒可能手动改过）
           // 只有 title 完全为空时，才允许用第一句话生成
-          var title = currentSession.title;
-          if (!title && messages.length > 0) {
-            title = messages[0].content.slice(0, 20).replace(/!\[.*?\]\(.*?\)/g, '[图片]');
-          }
+          var title = currentSession.title || '新对话';
           updatedSessions[existingSessionIndex] = _objectSpread(_objectSpread({}, currentSession), {}, {
             messages: messages,
             title: title,
@@ -8288,7 +8312,7 @@ const a4RollbackRef = useRef(null);
           // 此时只创建占位，不覆盖任何已有数据
           var newSession = {
             id: currentSessionId,
-            title: titleFromMessages(messages),
+            title: '新对话',
             messages: messages,
             timestamp: Date.now(),
             createdAt: a4KnownWindowCreationTime(currentSessionId)
@@ -8402,11 +8426,30 @@ const a4RollbackRef = useRef(null);
   // completed reply. The origin's IndexedDB write transaction serializes claims
   // across its pages. The tiny persistent marker is not chat/backup/sync payload.
   const a5TitleMemory = new Map();
+            const a5TitleTries = useRef(new Map());
   const a5TitleKey = id => 'xingyue_first_title_a5_v1:' + String(id);
+  // Failed title requests are retryable leases, not permanent attempts.
+  const A5_TITLE_ATTEMPT_TTL_MS = 45 * 1000;
   const a5TitleMarker = id => {
+      const key = a5TitleKey(id);
       const local = a5TitleMemory.get(String(id));
-      const saved = localStorage.getItem(a5TitleKey(id));
-      return local === 'manual' || saved === 'manual' ? 'manual' : saved || local || '';
+      let saved = '';
+      try { saved = localStorage.getItem(key) || ''; } catch (_) {}
+      if (local === 'manual' || saved === 'manual') return 'manual';
+      const marker = saved || local || '';
+      const match = marker.match(/^attempted:(\d+)$/);
+      if (match && Date.now() - Number(match[1]) < A5_TITLE_ATTEMPT_TTL_MS) return marker;
+      if (marker === 'attempted' || marker.startsWith('attempted:')) {
+          a5TitleMemory.delete(String(id));
+          try { if (localStorage.getItem(key) === marker) localStorage.removeItem(key); } catch (_) {}
+      }
+      return '';
+  };
+  const a5TitleAttempted = id => /^attempted:\d+$/.test(a5TitleMarker(id));
+  const a5ReleaseTitleAttempt = (id, expected) => {
+      if (!expected || a5TitleMarker(id) !== expected) return;
+      a5TitleMemory.delete(String(id));
+      try { if (localStorage.getItem(a5TitleKey(id)) === expected) localStorage.removeItem(a5TitleKey(id)); } catch (_) {}
   };
   const a5MarkManualTitle = id => {
       if (id === null || id === undefined || !String(id)) return;
@@ -8446,7 +8489,8 @@ const a4RollbackRef = useRef(null);
   const autoGenerateTitle = async (targetSessionId, currentMsgs, route = {}) => {
       const id = String(targetSessionId ?? '');
       const tools = window.XingyueTitleGenerator;
-      if (!id || !tools || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      if (!id || !tools || !window.XingyueHostSync?.isLocalWriter?.() || (a5TitleTries.current.get(id) || 0)>=3) return;
+      let reservation = null;
       try {
           const editor = route.useUnifiedChat ? (route.request || getUnifiedRequest()) : requestChat;
           if (typeof editor !== 'function') return;
@@ -8457,20 +8501,22 @@ const a4RollbackRef = useRef(null);
           const requestMessages = route.useUnifiedChat ? a5HostTitleMessages(titleSource) : titleSource;
           const fallback = String(titleFromMessages(currentMsgs) || '').trim();
           const isFallback = title => ['', '新对话', fallback].includes(String(title || '').trim());
-          const reservation = await a5WithTitleRecord(targetSessionId, latest => {
+          reservation = await a5WithTitleRecord(targetSessionId, latest => {
               if (!window.XingyueHostSync?.isLocalWriter?.() || a5TitleMarker(id)
                   || latest.archived === true || !isFallback(latest.title)
                   || !Array.isArray(latest.messages) || !latest.messages.some(message => message?.role === 'model' && String(message.content || '').trim())) return null;
-              localStorage.setItem(a5TitleKey(id), 'attempted');
-              a5TitleMemory.set(id, 'attempted');
-              return { title: String(latest.title || '').trim() };
+              const marker = 'attempted:' + Date.now();
+              try { localStorage.setItem(a5TitleKey(id), marker); } catch (_) {}
+              a5TitleMemory.set(id, marker);
+              return { title: String(latest.title || '').trim(), marker };
           });
           // A manual rename, deletion or writer handoff before the request wins.
-          if (!reservation || a5TitleMarker(id) !== 'attempted' || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          if (!reservation || !a5TitleAttempted(id) || a5TitleMarker(id) !== reservation.marker || !window.XingyueHostSync?.isLocalWriter?.()) return;
           const model = route.useUnifiedChat ? String(route.status?.model || '') : String(config.model || '').trim();
           const baseUrl = route.useUnifiedChat ? '' : settings.normalizeBaseUrl(config.baseUrl);
           if (route.useUnifiedChat && a5HostForegroundEpoch.current !== titleEpoch) return;
-          const response = await editor({
+          a5TitleTries.current.set(id,(a5TitleTries.current.get(id)||0)+1);
+                    const response = await editor({
               ...(route.useUnifiedChat ? { requestKind: 'title' } : {}),
               url: route.useUnifiedChat ? '' : baseUrl + '/chat/completions',
               headers: route.useUnifiedChat ? {} : { Authorization: 'Bearer ' + String(config.apiKey || '').trim(), 'Content-Type': 'application/json' },
@@ -8481,18 +8527,19 @@ const a4RollbackRef = useRef(null);
           });
           const parsed = window.XingyueChatClient.readCompletedReply(await response.json(), { unified: Boolean(route.useUnifiedChat) });
           const cleanTitle = tools.normalizeGeneratedTitle(parsed.content);
-          if (!cleanTitle || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          if (!cleanTitle || isFallback(cleanTitle) || !window.XingyueHostSync?.isLocalWriter?.()) return;
           const saved = await a5WithTitleRecord(targetSessionId, (latest, store) => {
               const current = String(latest.title || '').trim();
               const known = authoritativeTitles.get(targetSessionId);
-              if (!window.XingyueHostSync?.isLocalWriter?.() || a5TitleMarker(id) !== 'attempted' || latest.archived === true
+              if (!window.XingyueHostSync?.isLocalWriter?.() || a5TitleMarker(id) !== reservation.marker || latest.archived === true
                   || current !== reservation.title || (known && !isFallback(known))) return false;
               // Read, compare and change only the current row's title in one transaction.
               // Never copy the messages captured when the title request started.
               store.put({ ...latest, title: cleanTitle });
               return true;
           });
-          if (!saved || a5TitleMarker(id) !== 'attempted') return;
+          if (!saved || a5TitleMarker(id) !== reservation.marker) return;
+          a5ReleaseTitleAttempt(id, reservation.marker);
           if (!window.XingyueHostSync?.isLocalWriter?.()) return;
           const existing = authoritativeTitles.get(targetSessionId);
           if (existing && !isFallback(existing)) return;
@@ -8502,10 +8549,20 @@ const a4RollbackRef = useRef(null);
               if (String(row.id) !== id || row.archived === true || !isFallback(row.title) || a5TitleMemory.get(id) === 'manual') return row;
               return { ...row, title: cleanTitle };
           }));
-      } catch (error) {
+      const fresh = await idbGetSession(targetSessionId);
+                    if (fresh && fresh.title === cleanTitle && fresh.archived !== true
+                        && !a5TitleMarker(id) && authoritativeTitles.get(targetSessionId) === cleanTitle
+                        && String(activeTurnRef.current?.sessionId ?? '') !== id && window.XingyueHostSync?.isLocalWriter?.()
+                        && canSyncSessionToHost(fresh)) {
+                        await window.XingyueHostSync.syncSession(fresh, { immediate:true });
+                    }
+                } catch (error) {
+          a5ReleaseTitleAttempt(id, reservation?.marker);
           // A failed or unpersistable title must never turn the completed chat into a failed turn.
           if (route.useUnifiedChat && ['GEMINI_TITLE_YIELDED', 'GEMINI_CHAT_BUSY', 'GEMINI_CHAT_ADMISSION_TIMEOUT'].includes(error?.code)) return;
           console.warn('[星月舱] 本次智能取名未更新，保留现有窗口名', error?.code || error?.name || 'error');
+      } finally {
+          a5ReleaseTitleAttempt(id, reservation?.marker);
       }
   };
 
@@ -11019,7 +11076,7 @@ const renderA4SavedHealthVersions = () => {
             }
             _context66.prev = 22;
             _context66.next = 25;
-            return mobileDiaryClient.readLatestDiaries();
+            return a5DiaryForTurn(mobileDiaryClient, mobileDiaryConnected, vaultRecentDiaryCandidates);
           case 25:
             current = _context66.sent;
             phoneDiaryAvailable = true;
@@ -13090,7 +13147,7 @@ const renderA4SavedHealthVersions = () => {
             }
             editedSession = {
               id: currentSessionId,
-              title: (existing === null || existing === void 0 ? void 0 : existing.title) || titleFromMessages(updatedMessages),
+              title: (existing === null || existing === void 0 ? void 0 : existing.title) || '新对话',
               messages: updatedMessages,
               timestamp: Date.now(),
               createdAt: a4KnownWindowCreationTime(currentSessionId,existing)
@@ -13153,6 +13210,7 @@ const renderA4SavedHealthVersions = () => {
 
       try {
           const { url, headers, payload } = await generatePayload(newHistoryForAPI, false);
+                    delete payload.tools; delete payload.tool_choice; payload.stream=Boolean(turnStreamOutput);
           if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
           const response = await requestChatForTurn({ url, headers, payload, signal: requestController.signal });
           
@@ -13162,8 +13220,9 @@ const renderA4SavedHealthVersions = () => {
               let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
               const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
               if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
-              if (!aiText && !reasoningText) aiText = "无回复";
+              a5RequireBody(aiText);
               aiText = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newHistoryForAPI.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+                        a5RequireBody(aiText);
               a5AssertTurn(requestController);
               const finalMsgs = [...newHistoryForAPI, {
                   role: 'model', content: aiText, reasoningContent: reasoningText, timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: config.model,
@@ -13193,7 +13252,8 @@ const renderA4SavedHealthVersions = () => {
               const tm = fd.match(/<think>([\s\S]*?)<\/think>/);
               if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
               a5AssertTurn(requestController);
-              const finalModel = commitStreamedMessageVariant({
+              a5RequireBody(fd);
+                        const finalModel = commitStreamedMessageVariant({
                   role: 'model', content: '', reasoningContent: '', timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: config.model,
                   variants: [{ content: '', reasoningContent: '', modelName: config.model, timestamp: getTimestamp() }], currentVariantIndex: 0
               }, 0, fd, reasoningText, getTimestamp());
@@ -13222,7 +13282,7 @@ const renderA4SavedHealthVersions = () => {
       }
   };
 
-  const handleRegenerate = async () => {
+  const handleRegenerate = async ({plainRetry=false} = {}) => {
       if (isLoading || chatAbortControllerRef.current || editingMessageIndex !== null || messages.length === 0) return;
       if (!window.XingyueHostSync?.isLocalWriter?.()) { showToast('当前设备为只读，先切换为可继续聊天的设备'); return; }
       let newMessages = [...messages];
@@ -13244,7 +13304,7 @@ const renderA4SavedHealthVersions = () => {
       const previousMessagesForTitle = messages;
       beginWindowTurn(streamSessionId, requestController);
       const requestChatForTurn = route.request;
-      const turnStreamOutput = route.useUnifiedChat ? false : config.streamOutput;
+      const turnStreamOutput = (route.useUnifiedChat || plainRetry) ? false : config.streamOutput;
       let streamSyncGuard = null;
 
       let variants = existingModelMsg?.variants ? [...existingModelMsg.variants] : [];
@@ -13269,6 +13329,7 @@ const renderA4SavedHealthVersions = () => {
 
       try {
           const { url, headers, payload } = await generatePayload(newMessages, true);
+                    delete payload.tools; delete payload.tool_choice; payload.stream=Boolean(turnStreamOutput);
           if (turnStreamOutput) streamSyncGuard = beginStreamSyncGuard(streamSessionId);
           const response = await requestChatForTurn({ url, headers, payload, signal: requestController.signal });
           
@@ -13278,8 +13339,9 @@ const renderA4SavedHealthVersions = () => {
               let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
               const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
               if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
-              if (!aiText && !reasoningText) aiText = "无回复";
+              a5RequireBody(aiText);
               aiText = await finalizeAssistantText(aiText, { sessionId: currentSessionId, messageCount: newMessages.length + 1, request: { payload, url, headers, signal: requestController.signal } });
+                        a5RequireBody(aiText);
               const finalMsgs = (streamSnapshot || streamingStartMessages).map((message, index, allMessages) => {
                   if (index !== allMessages.length - 1 || message?.role !== 'model') return message;
                   const finalVariants = Array.isArray(message.variants) ? [...message.variants] : [];
@@ -13316,7 +13378,8 @@ const renderA4SavedHealthVersions = () => {
               const tm = fd.match(/<think>([\s\S]*?)<\/think>/);
               if (tm) fd = fd.replace(/<think>[\s\S]*?<\/think>/, '').trim();
               a5AssertTurn(requestController);
-              const finalModel = commitStreamedMessageVariant(updatedModelMsg, newVariantIndex, fd, reasoningText, generationStamp);
+              a5RequireBody(fd);
+                        const finalModel = commitStreamedMessageVariant(updatedModelMsg, newVariantIndex, fd, reasoningText, generationStamp);
               finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
               finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(item => item.label).join('\n') : undefined;
               const finalMsgs = [...newMessages, finalModel];
@@ -13480,7 +13543,7 @@ const renderA4SavedHealthVersions = () => {
               try {
                   await idbPutSessionSafe({
                       id: activeSessionId,
-                      title: titleFromMessages(newHistory),
+                      title: '新对话',
                       messages: newHistory,
                       timestamp: Date.now(),
                       createdAt: a4KnownWindowCreationTime(activeSessionId)
@@ -13516,7 +13579,7 @@ const renderA4SavedHealthVersions = () => {
                   displayTurn(requestController, recordedHistory);
                   const completedSession = {
                       id: activeSessionId,
-                      title: titleFromMessages(recordedHistory),
+                      title: '新对话',
                       messages: recordedHistory,
                       timestamp: Date.now(),
                       createdAt: a4KnownWindowCreationTime(activeSessionId)
@@ -13623,7 +13686,7 @@ const renderA4SavedHealthVersions = () => {
                       reasoningText = thinkMatch[1].trim() + (reasoningText ? `\n${reasoningText}` : '');
                       aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim();
                   }
-                  if (!aiText && !reasoningText) aiText = '无回复';
+                  a5RequireBody(aiText);
                   try {
                       aiText = await finalizeAssistantText(aiText, {
                           sessionId: activeSessionId,
@@ -13667,7 +13730,7 @@ const renderA4SavedHealthVersions = () => {
                           // A direct video first turn must not call the legacy
                           // title-generation model. Preserve an existing window
                           // title/creation time; otherwise derive both locally.
-                          title: existingTitle || titleFromMessages(finalMsgs) || '新对话',
+                          title: existingTitle || '新对话',
                           messages: finalMsgs,
                           timestamp: Date.now(),
                           createdAt: a4KnownWindowCreationTime(activeSessionId,existingSession)
@@ -13993,9 +14056,10 @@ const renderA4SavedHealthVersions = () => {
                   // 处理 <think> 标签
                   const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
                   if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
-                  if (!aiText && !reasoningText) aiText = "无回复";
+                  a5RequireBody(aiText);
                   aiText = enforceFileWriteAnswer(enforceCodexDelegationAnswer(enforceAuthorizedFileAnswer(enforceNaturalBrowserAction(enforceAuthenticatedBrowserEvidence(enforceDedicatedBrowserInstructions(enforceChromeBridgeEvidence(enforceCurrentBrowserEvidence(aiText, requireCurrentBrowserRead, toolCallLog), requireChromeBridgeRead, toolCallLog), toolCallLog), toolCallLog), requireNaturalBrowserAction, toolCallLog, conversationMessages), conversationMessages, toolCallLog), conversationMessages, toolCallLog), conversationMessages, toolCallLog);
                   aiText = await finalizeAssistantText(aiText, { sessionId: activeSessionId, messageCount: newHistory.length + 1, request: { payload: { ...payload, messages: conversationMessages }, url: endpointUrl, headers, signal: requestController.signal } });
+                        a5RequireBody(aiText);
 
                   // 构建工具调用摘要（折叠展示在消息顶部）
                   let toolCallSummary = '';
@@ -14032,8 +14096,9 @@ const renderA4SavedHealthVersions = () => {
                   let aiText = parsedMessage.content; let reasoningText = parsedMessage.reasoningContent;
                   const thinkMatch = aiText.match(/<think>([\s\S]*?)<\/think>/);
                   if (thinkMatch) { reasoningText = thinkMatch[1].trim() + (reasoningText ? '\n' + reasoningText : ''); aiText = aiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
-                  if (!aiText && !reasoningText) aiText = "无回复";
+                  a5RequireBody(aiText);
                   aiText = await finalizeAssistantText(aiText, { sessionId: activeSessionId, messageCount: newHistory.length + 1, request: { payload, url: endpointUrl, headers, signal: requestController.signal } });
+                        a5RequireBody(aiText);
                   const finalMsgs = [...newHistory, { 
                       role: 'model', content: aiText, reasoningContent: reasoningText, timestamp: getTimestamp(), timestampRaw: Date.now(), modelName: turnModelName,
                       variants: [{ content: aiText, reasoningContent: reasoningText, modelName: turnModelName, timestamp: getTimestamp() }], currentVariantIndex: 0
@@ -14082,7 +14147,8 @@ const renderA4SavedHealthVersions = () => {
                   const thinkMatchFinal = cleanedAiText.match(/<think>([\s\S]*?)<\/think>/);
                   if (thinkMatchFinal) { finalDisplay = cleanedAiText.replace(/<think>[\s\S]*?<\/think>/, '').trim(); }
                   a5AssertTurn(requestController);
-                  const finalModel = commitStreamedMessageVariant(streamingPlaceholder, 0, finalDisplay, reasoningText, getTimestamp());
+                  a5RequireBody(finalDisplay);
+                        const finalModel = commitStreamedMessageVariant(streamingPlaceholder, 0, finalDisplay, reasoningText, getTimestamp());
                   finalModel.toolCalls = searchResult.toolCallLog.length ? persistToolCalls(searchResult.toolCallLog) : undefined;
                   finalModel.toolCallSummary = searchResult.toolCallLog.length ? searchResult.toolCallLog.map(item => item.label).join('\n') : undefined;
                   const finalMsgs = [...newHistory, finalModel];
@@ -15467,7 +15533,7 @@ const renderA4SavedHealthVersions = () => {
       }, msg.timestamp || '', msg.editedAt && /*#__PURE__*/React.createElement("span", {
         title: msg.editedAt
       }, msg.resentAt ? ' · 已编辑重发' : ' · 已编辑'))))));
-    }), visibleLoading && /*#__PURE__*/React.createElement("div", {
+    }), a5RenderTurnDraft(), !!a5StatusForTurn() && /*#__PURE__*/React.createElement("div", {
       className: "mc-chat-loading flex justify-start",
       role: "status",
       "aria-live": "polite"
@@ -15477,7 +15543,7 @@ const renderA4SavedHealthVersions = () => {
       name: "Sparkles",
       size: 14,
       className: "text-blue-400 animate-pulse"
-    }), /*#__PURE__*/React.createElement("span", null, "\u6B63\u5728\u8BFB\u53D6\u4E0E\u601D\u8003..."))), visibleLoading && activeToolCalls.length > 0 && /*#__PURE__*/React.createElement("div", {
+    }), /*#__PURE__*/React.createElement("span", null, a5StatusForTurn()))), visibleLoading && activeToolCalls.length > 0 && /*#__PURE__*/React.createElement("div", {
       className: "mc-chat-active-tools flex justify-start animate-fade-in",
       "aria-live": "polite"
     }, /*#__PURE__*/React.createElement("div", {
@@ -15555,7 +15621,7 @@ const renderA4SavedHealthVersions = () => {
     onClear: clearPendingTextAttachment,
     onRetry: retryPendingTextAttachment,
     onStop: stopPendingTextAttachmentRead
-  })), a5RenderTurnDraft(), /*#__PURE__*/React.createElement("div", {
+  })), /*#__PURE__*/React.createElement("div", {
     className: "xy-chat-composer mc-chat-composer bg-gray-100 hover:bg-gray-200/70 focus-within:bg-white focus-within:shadow-md focus-within:ring-1 focus-within:ring-gray-300 rounded-[24px] flex items-end p-2 pl-4 pr-3 transition-all duration-200 relative",
     role: "group",
     "aria-label": "\u6D88\u606F\u7F16\u8F91\u5668"

@@ -21,15 +21,36 @@
         return response;
     };
 
+    const textFromContent = content => Array.isArray(content)
+        ? content.filter(part => part && (!part.type || part.type === 'text' || part.type === 'output_text') && typeof part.text === 'string')
+            .map(part => String(part.text || '')).join('')
+        : typeof content === 'string' ? content : '';
+
     const readMessage = (data) => {
         const error = chatFrameError(data);
         if (error) throw streamError('A5_RESPONSE_ERROR', error);
         const message = data?.choices?.[0]?.message;
         return {
-            content: message?.content || '',
+            content: textFromContent(message?.content ?? data?.content ?? data?.output_text),
             reasoningContent: message?.reasoning_content || '',
             message,
-            finishReason: data?.choices?.[0]?.finish_reason || ''
+            finishReason: data?.choices?.[0]?.finish_reason || data?.stop_reason || ''
+        };
+    };
+
+    const readTextDelta = (data,event = '') => {
+        const choiceDelta = data?.choices?.[0]?.delta;
+        const delta = data?.delta;
+        const responseDelta = data?.response?.output_text?.delta;
+        const type = String(data?.type || event || '').toLowerCase();
+        const bare = !type || type === 'text_delta' || type === 'response.output_text.delta';
+        const anthropic = type === 'content_block_delta' && (!delta?.type || delta.type === 'text_delta');
+        const content = choiceDelta?.content ?? (bare && typeof delta === 'string' ? delta : (bare || anthropic) ? delta?.text : undefined)
+            ?? responseDelta ?? data?.output_text_delta;
+        const reasoning = choiceDelta?.reasoning_content ?? delta?.thinking ?? delta?.reasoning_content ?? '';
+        return {
+            content: typeof content === 'string' ? content : textFromContent(content),
+            reasoningContent: typeof reasoning === 'string' ? reasoning : textFromContent(reasoning)
         };
     };
 
@@ -38,11 +59,7 @@
         if (!trimmed.startsWith('data: ') || trimmed === 'data: [DONE]') return null;
         try {
             const data = JSON.parse(trimmed.slice(6));
-            const delta = data?.choices?.[0]?.delta;
-            return delta ? {
-                content: delta.content || '',
-                reasoningContent: delta.reasoning_content || ''
-            } : null;
+            return readTextDelta(data);
         } catch {
             return null;
         }
@@ -75,12 +92,13 @@
 
     const finishMarker = data => data?.choices?.[0]?.finish_reason ?? data?.finishReason
         ?? data?.finish_reason ?? data?.stop_reason ?? data?.response?.incomplete_details?.reason
-        ?? data?.incomplete_details?.reason ?? data?.response?.status ?? data?.status ?? '';
+        ?? data?.incomplete_details?.reason ?? data?.response?.status ?? data?.status
+        ?? data?.delta?.stop_reason ?? '';
     const normalizeFinish = value => String(value || '').trim().toLowerCase().replace(/-/g, '_');
-    const partialReply = data => {
-        const value = data?.choices?.[0]?.message?.content ?? data?.text ?? data?.content ?? data?.message?.content;
-        return typeof value === 'string' ? value : '';
-    };
+    const partialReply = data => textFromContent(
+        data?.choices?.[0]?.message?.content ?? data?.text ?? data?.content
+            ?? data?.message?.content ?? data?.output_text
+    );
     // Apply one classification before the response can be treated as a finished assistant message.
     // Missing and unrecognized markers remain compatible with existing JSON providers; an SSE EOF
     // still needs its normal [DONE] frame or a recognized terminal marker.
@@ -101,7 +119,7 @@
         return { terminal: /^(stop|end_turn|complete|completed|eos|tool_calls|function_call|stop_sequence)$/.test(finish) };
     };
     const explicitFinishError = data => {
-        const candidates = [data?.choices?.[0]?.finish_reason, data?.finishReason, data?.finish_reason, data?.stop_reason,
+        const candidates = [data?.delta?.stop_reason, data?.type === 'response.incomplete' ? 'incomplete' : null, data?.choices?.[0]?.finish_reason, data?.finishReason, data?.finish_reason, data?.stop_reason,
             data?.response?.incomplete_details?.reason, data?.incomplete_details?.reason,
             data?.response?.status, data?.status, data?.response?.finish_reason];
         for (const marker of candidates) {
@@ -168,11 +186,14 @@
                 const latest = data?.choices?.[0]?.delta?.content;
                 throw tagPartial(streamError('A5_STREAM_ERROR', error), text + (typeof latest === 'string' ? latest : partialReply(data)));
             }
-            const first = data?.choices?.[0];
-            const delta = first?.delta;
-            if (typeof delta?.content === 'string') text += delta.content;
-            if (typeof delta?.reasoning_content === 'string') reasoning += delta.reasoning_content;
-            if (delta && (delta.content || delta.reasoning_content)) onProgress?.({ text, reasoning });
+            const delta = readTextDelta(data,event);
+            if (delta.content) text += delta.content;
+            else if (!text) {
+                const snapshot = data?.choices?.[0]?.message?.content ?? (data?.type==='response.output_text.done'?data.text:undefined);
+                text=textFromContent(snapshot);
+            }
+            if (delta.reasoningContent) reasoning += delta.reasoningContent;
+            if (delta.content || delta.reasoningContent) onProgress?.({ text, reasoning });
             const invalid = explicitFinishError(data);
             if (invalid) throw tagPartial(streamError(invalid.code, invalid.message), text);
             terminal = classifyFinish(finishMarker(data)).terminal || terminal;
@@ -220,7 +241,7 @@
                 }
             }
             checkAbort(signal);
-            if (!text.trim() && !reasoning.trim()) throw streamError('A5_STREAM_EMPTY', '已收到完成帧，但没有回复正文');
+            if (!text.trim()) throw streamError('A5_STREAM_EMPTY', '已收到完成帧，但没有回复正文');
             return { text, reasoning };
         } finally {
             if (!exhausted) {
@@ -255,7 +276,7 @@
     const readUnifiedMessage = data => {
         const choicesMessage = data?.choices?.[0]?.message;
         return {
-            content: String(data?.text ?? choicesMessage?.content ?? data?.content ?? data?.message?.content ?? ''),
+            content: textFromContent(data?.text ?? choicesMessage?.content ?? data?.content ?? data?.message?.content ?? data?.output_text),
             reasoningContent: String(data?.reasoningContent ?? data?.reasoning_content ?? choicesMessage?.reasoning_content ?? ''),
             message: choicesMessage || data?.message || null,
             finishReason: String(finishMarker(data)),
