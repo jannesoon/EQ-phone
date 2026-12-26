@@ -345,7 +345,7 @@
                 else merged.push([...interval]);
                 return merged;
             }, []);
-        return { intervals: normalized, reliable };
+        return { intervals: normalized, reliable: reliable && value.a7CoverageTimeConflict !== true };
     };
     const formatMessageIntervals = intervals => (Array.isArray(intervals) ? intervals : [])
         .map(([first, last]) => first === last ? `message-${first}` : `message-${first}～message-${last}`)
@@ -414,21 +414,39 @@
             notes.push('正在回应旧输入。原话中的相对时间以原文为准，本轮请求日为' + requestParts.dateKey + '。');
             return notes.join('');
         }
+        // Keep the latest actual reply but don't let a reply spanning midnight
+        // erase the previous user's original date and elapsed interval.
+        const usableDialogue = prior => ['user', 'assistant', 'model'].includes(prior?.role)
+            && !prior.tool_calls?.length && !prior.function_call && prior.modelName !== 'memory-governance';
+        const significant = (parts, timestamp) => parts.dateKey !== currentParts.dateKey || reference - timestamp >= 360 * 60000;
+        const elapsed = timestamp => {
+            const minutes = Math.floor((reference - timestamp) / 60000);
+            return minutes < 1 ? '不足1分钟' : (minutes >= 60 ? Math.floor(minutes / 60) + '小时' : '') + (minutes % 60 ? minutes % 60 + '分钟' : '');
+        };
+        const describe = parts => parts.dateKey + ' ' + parts.timeLabel + '（' + relativeDateLabel(parts.dateKey, reference) + '）';
         for (let i = currentIndex - 1; i >= 0; i--) {
             const prior = values[i];
-            if (!['user', 'assistant', 'model'].includes(prior?.role) ||
-                prior.tool_calls?.length || prior.function_call || prior.modelName === 'memory-governance') continue;
-            const previous = messageTimestampMs(prior);
-            const parts = shanghaiParts(previous);
-            // Do not skip an undated turn to guess a gap from an older one.
-            if (!parts || previous > reference) break;
-            const minutes = Math.floor((reference - previous) / 60000);
-            if (parts.dateKey === currentParts.dateKey && minutes < 360) break;
-            const elapsed = minutes < 1 ? '不足1分钟' : (minutes >= 60 ? Math.floor(minutes / 60) + '小时' : '') +
-                (minutes % 60 ? minutes % 60 + '分钟' : '');
-            notes.push('上次对话（message-' + (i + 1) + '）在' + parts.dateKey + ' ' + parts.timeLabel +
-                '（' + relativeDateLabel(parts.dateKey, reference) + '），到本条实际过去' + elapsed +
-                '。这是发言时间，旧话里的“刚刚”以当时为准。只在相关时自然使用。');
+            if (!usableDialogue(prior)) continue;
+            const previous = messageTimestampMs(prior), parts = shanghaiParts(previous);
+            if (!parts || previous > reference) break; // no guessing past an unknown/ambiguous turn
+            const priorSignificant = significant(parts, previous);
+            let describedPriorUser = false;
+            if (prior.role !== 'user') {
+                for (let j = i - 1; j >= 0; j--) {
+                    const user = values[j];
+                    if (user?.role !== 'user' || !usableDialogue(user)) continue;
+                    const userTime = messageTimestampMs(user), userParts = shanghaiParts(userTime);
+                    if (userParts && userTime <= previous && significant(userParts, userTime)
+                        && (userParts.dateKey !== parts.dateKey || !priorSignificant)) {
+                        notes.push('上轮用户原话（message-' + (j + 1) + '）在' + describe(userParts) + '，到本条实际过去' + elapsed(userTime)
+                            + '；上次助手回复（message-' + (i + 1) + '）在' + describe(parts) + '。两者都是原发时间，不能把助手回复日套到上一条用户原话。旧话里的“刚刚”以当时为准。只在相关时自然使用。');
+                        describedPriorUser = true;
+                    }
+                    break; // don't guess past an unknown prior user
+                }
+            }
+            if (!describedPriorUser && priorSignificant) notes.push('上次对话（message-' + (i + 1) + '）在' + describe(parts)
+                + '，到本条实际过去' + elapsed(previous) + '。这是发言时间，旧话里的“刚刚”以当时为准。只在相关时自然使用。');
             break;
         }
         return notes.join('');
@@ -572,20 +590,50 @@
         };
     };
 
-    // Enrich request-only copies from the source ledger, never rewrite stored summaries.
-    const checkpointWithSourceTimes = (checkpoint, messages) => {
+    // A count or text-only rolling hash doesn't prove a replacement branch's
+    // original clock. Preserve stored temporal provenance (including unknowns).
+    // Compare known ranges solely to detect conflicting overlap in the request
+    // copy; never rewrite an original summary or its stored date.
+    const checkpointForRequest = (checkpoint, messages) => {
         if (!checkpoint) return checkpoint;
         const copy = cloneJsonValue(checkpoint);
+        const finite = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+        const conflictsWith = (saved, actual) => {
+            if (!saved || typeof saved !== 'object') return false;
+            for (const end of ['first', 'last']) {
+                const raw = end + 'TimestampRaw', day = end + 'Date';
+                if (finite(saved[raw])) {
+                    if (!finite(actual[raw]) || Number(saved[raw]) !== Number(actual[raw])) return true;
+                } else if (textOf(saved[day]) && textOf(saved[day]) !== textOf(actual[day])) return true;
+            }
+            // dateKeys is the original ledger's ordered distinct dates. Endpoints
+            // alone do not verify the middle dates. A missing list supplies no
+            // evidence; a known list that cannot be matched means uncertain overlap
+            // (including newly missing timestamps), not a newly inferred date.
+            const knownDays = Array.isArray(saved.dateKeys) && saved.dateKeys.length
+                && saved.dateKeys.every(day => typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day));
+            if (knownDays && (saved.dateKeys.length !== actual.dateKeys.length
+                || saved.dateKeys.some((day, index) => day !== actual.dateKeys[index]))) return true;
+            return (Number.isInteger(saved.missingCount) && saved.missingCount !== actual.missingCount)
+                || (Number.isInteger(saved.knownCount) && saved.knownCount !== actual.knownCount);
+        };
         const revision = copy.active || copy;
         const content = revision.content || revision;
         const total = content?.sourceCoverage?.totalMessages;
-        if (Number.isInteger(total) && total > 0 && total <= messages.length) {
-            content.sourceCoverage.temporalRange = summarizeMessageTimeRange(messages.slice(0, total));
-        }
+        const explicitCoverage = coverageFromSource(content);
+        // The full current ledger is available here, before budget trimming.
+        // A shorter branch cannot verify a confirmed summary that covered more
+        // original positions. Retain the old snapshot, never fill its absent time.
+        const shortened = (Number.isInteger(total) && total > messages.length)
+            || (explicitCoverage.reliable && explicitCoverage.intervals.some(([, last]) => last > messages.length));
+        const knownClockMismatch = Number.isInteger(total) && total > 0 && total <= messages.length
+            && conflictsWith(content.sourceCoverage.temporalRange, summarizeMessageTimeRange(messages.slice(0, total)));
+        if (shortened || knownClockMismatch) content.a7CoverageTimeConflict = true;
         for (const segment of copy.rolling?.segments || []) {
             if (Number.isInteger(segment.fromIndex) && Number.isInteger(segment.toIndex)
-                && segment.fromIndex >= 0 && segment.toIndex >= segment.fromIndex && segment.toIndex < messages.length) {
-                segment.temporalRange = summarizeMessageTimeRange(messages.slice(segment.fromIndex, segment.toIndex + 1), { startIndex: segment.fromIndex });
+                && segment.fromIndex >= 0 && segment.toIndex >= segment.fromIndex && segment.toIndex < messages.length
+                && conflictsWith(segment.temporalRange, summarizeMessageTimeRange(messages.slice(segment.fromIndex, segment.toIndex + 1), { startIndex: segment.fromIndex }))) {
+                segment.a7CoverageTimeConflict = true;
             }
         }
         return copy;
@@ -691,7 +739,10 @@
         addSystemLayer('memory', 'memory', historicalLayerBoundary('memory', memory));
         addSystemLayer('recent-life', 'recent-life', historicalLayerBoundary('recent-life', recentLife));
         const values = Array.isArray(messages) ? messages : [];
-        const timedContinuity = checkpointWithSourceTimes(continuity, values);
+        const timedContinuity = checkpointForRequest(continuity, values);
+        const timedContent = (timedContinuity?.active || timedContinuity)?.content || timedContinuity?.active || timedContinuity;
+        const coverageTimeConflict = timedContent?.a7CoverageTimeConflict === true
+            || (timedContinuity?.rolling?.segments || []).some(item => item.a7CoverageTimeConflict === true);
         const rawContinuityText = checkpointText(timedContinuity);
         const fixedWithoutContinuity = [identity, historicalLayerBoundary('memory', memory), historicalLayerBoundary('recent-life', recentLife), runtime]
             .reduce((total, value) => total + estimateTextTokens(value), 0);
@@ -730,7 +781,7 @@
                 temporalContext = buildTemporalContext(selected, { now, startIndex: selectedStartIndex });
             }
             const shouldUseContinuity = Boolean(rawContinuityText)
-                && (Number(contextWindowTokens) <= 0 || selectedStartIndex > 0);
+                && (Number(contextWindowTokens) <= 0 || selectedStartIndex > 0 || coverageTimeConflict);
             const nextContinuityText = shouldUseContinuity
                 ? continuityTextForSelection(timedContinuity, selectedStartIndex, selected.length ? selectedStartIndex + selected.length - 1 : selectedStartIndex - 1).text
                 : '';

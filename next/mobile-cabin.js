@@ -715,7 +715,7 @@ function _typeof(o) { "@babel/helpers - typeof"; return _typeof = "function" == 
               setUpdateState({
                 checking: false,
                 available: result.hasUpdate,
-                text: result.hasUpdate ? '有新版本，点击更新页面' : '已经是最新版本'
+                text: result.hasUpdate ? '有新版本，点击更新页面' : result.offlineReady === true ? '已经是最新版本 · 离线就绪' : '已是当前版本 · 离线资源尚未就绪，请保持联网'
               });
               _context2.next = 17;
               break;

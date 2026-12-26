@@ -190,21 +190,49 @@ const filterLocalRows = (rows, storage = getStorage()) => (Array.isArray(rows) ?
 
     const parseDate = value => {
         if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
-        const raw = textOf(value).replace(/\s*\(已编辑\)\s*/g, '').replace(/年|月/g, '-').replace(/日/g, '');
+        const raw = textOf(value).replace(/\s*\(已编辑\)\s*/g, '').trim();
         if (!raw) return null;
-        const normalized = raw.replace(/\//g, '-');
-        const parsed = new Date(normalized);
+        // Product calendar is Asia/Shanghai. An unzoned COMPLETE legacy time
+        // belongs to that calendar, not the device/process timezone. A date-only
+        // value retains its original day. Never let Date.parse guess or roll over.
+        const normalized = raw.replace(/^(\d{4})年(\d{1,2})月(\d{1,2})日/u, '$1-$2-$3').replace(/\//g, '-');
+        const match = normalized.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?)?(?:\s*(Z|UTC|GMT|[+-]\d{2}:?\d{2}))?$/iu);
+        if (!match) return null;
+        const [, y, mo, d, h, min, sec, fraction, zone] = match;
+        const year = Number(y), month = Number(mo), day = Number(d);
+        const hours = Number(h || 0), minutes = Number(min || 0), seconds = Number(sec || 0);
+        const millis = Number(String(fraction || '').padEnd(3, '0').slice(0, 3));
+        if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31 || hours > 23 || minutes > 59 || seconds > 59
+            || (h === undefined && zone)) return null;
+        const calendar = new Date(0);
+        calendar.setUTCFullYear(year, month - 1, day);
+        calendar.setUTCHours(hours, minutes, seconds, millis);
+        if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return null;
+        let offsetMinutes = 8 * 60;
+        if (zone) {
+            if (/^(?:Z|UTC|GMT)$/iu.test(zone)) offsetMinutes = 0;
+            else {
+                const offsetHours = Number(zone.slice(1, 3)), offsetMins = Number(zone.slice(-2));
+                if (offsetHours > 23 || offsetMins > 59) return null;
+                offsetMinutes = (zone[0] === '-' ? -1 : 1) * (offsetHours * 60 + offsetMins);
+            }
+        }
+        const parsed = new Date(calendar.getTime() - offsetMinutes * 60000);
         return Number.isNaN(parsed.getTime()) ? null : parsed;
     };
 
     const safeDateLabel = value => {
         const date = parseDate(value);
-        if (!date) return textOf(value) || '日期未标注';
+        if (!date) return textOf(value) ? '日期未知（原记录未能核对）' : '日期未标注';
         return new Intl.DateTimeFormat('zh-CN', {
             timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit'
         }).format(date);
     };
 
+    // Only an in-process exact source-row reference can prove which legacy
+    // row already entered recent-life. WeakMap does not persist/inject IDs,
+    // fields or raw references into selection objects or external payloads.
+    const localSourceByCandidate = new WeakMap();
     const normalizeLocalCandidates = memories => (Array.isArray(memories) ? memories : []).flatMap(item => {
         if (isRemoved(item)) return [];
         const type = textOf(item?.type).toLowerCase();
@@ -217,12 +245,14 @@ const filterLocalRows = (rows, storage = getStorage()) => (Array.isArray(rows) ?
         const author = textOf(item?.author || metadata.author || (kind === 'window-log' ? 'Ethan & Qiqi' : ''));
         // 旧导入日记没有可靠作者字段，先留在资料库，不自动进入活跃近期生活层。
         if (kind === 'ethan-diary' && !/^ethan(?:\b|[._-])/i.test(author)) return [];
-        return [{
+        const candidate = {
             id: textOf(item?.id || item?.name), kind, title: textOf(item?.title || item?.name), content,
             author, source: textOf(item?.source || 'host-formal'), date: item?.date,
             cloudEntryId: textOf(item?.cloudEntryId || metadata.cloudEntryId || metadata.cloud_entry_id),
             sessionId: textOf(item?.sessionId || metadata.sessionId), confirmation: 'formal-host'
-        }];
+        };
+        localSourceByCandidate.set(candidate, item);
+        return [candidate];
     });
 
     const normalizeCloudDiaryCandidates = entries => filterCloudRows(entries).flatMap(item => {
@@ -254,7 +284,10 @@ const filterLocalRows = (rows, storage = getStorage()) => (Array.isArray(rows) ?
             const tokens = estimateTokens(`${item.title}\n${item.content}`) + 28;
             // 不为凑预算机械截断正文；放不下的整篇留在候选池，按需检索。
             if (tokens > budget || usedTokens + tokens > budget) continue;
-            chosen.push({ ...item, estimatedTokens: tokens });
+            const selected = { ...item, estimatedTokens: tokens };
+            const sourceRow = localSourceByCandidate.get(item);
+            if (sourceRow) localSourceByCandidate.set(selected, sourceRow);
+            chosen.push(selected);
             seen.add(duplicateKey);
             usedTokens += tokens;
         }
@@ -268,6 +301,23 @@ const filterLocalRows = (rows, storage = getStorage()) => (Array.isArray(rows) ?
         }
         const title = item.title ? `《${item.title}》\n` : '';
         return `【近期逸辰日记｜记录时间：${safeDateLabel(item.date)}｜${item.author}｜${item.source}】\n${title}${item.content}`;
+    };
+
+    // Consume one observed selected row for one identical input occurrence.
+    // A name, matching body, guessed ID, copied selected object or outside-
+    // budget record cannot prove this relation, so preserve it in the fallback.
+    const excludeSelectedLegacyJournals = (journals, selected) => {
+        const selectedRows = new Map();
+        for (const item of Array.isArray(selected) ? selected : []) {
+            const sourceRow = item && typeof item === 'object' ? localSourceByCandidate.get(item) : null;
+            if (sourceRow) selectedRows.set(sourceRow, (selectedRows.get(sourceRow) || 0) + 1);
+        }
+        return (Array.isArray(journals) ? journals : []).filter(journal => {
+            const count = selectedRows.get(journal) || 0;
+            if (!count) return true;
+            selectedRows.set(journal, count - 1);
+            return false;
+        });
     };
 
     const selectRecentLife = (options = {}) => {
@@ -309,7 +359,7 @@ const filterLocalRows = (rows, storage = getStorage()) => (Array.isArray(rows) ?
     };
 
     return Object.freeze({
-        estimateTokens, parseDate, normalizeLocalCandidates, normalizeCloudDiaryCandidates, selectRecentLife,
+        estimateTokens, parseDate, normalizeLocalCandidates, normalizeCloudDiaryCandidates, selectRecentLife, excludeSelectedLegacyJournals,
         isRemoved, removalStamp, knownStatus, beginCloudObservation, observeCloudRows, filterCloudRows,
         readDiaryCache, saveDiaryCache, filterLocalRows, formatStartupPrompt, isCloudMarkStorageKey, isRestoreStorageEvent, CLOUD_MARK_PREFIX, MEMORY_MARK_EVENT
     });

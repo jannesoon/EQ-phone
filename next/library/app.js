@@ -1,5 +1,5 @@
-import { renderReadableContent } from './content-format.js?v=phone-r24';
-import { apiUrl, readSession, request as apiRequest, requestJson } from './transport.js?v=phone-r24';
+import { renderReadableContent } from './content-format.js?v=phone-r25';
+import { apiUrl, readSession, request as apiRequest, requestJson } from './transport.js?v=phone-r25';
 // A fresh or legacy-cached book still renders if the optional module cannot
 // load. Only this panel is retried on page refresh; actions are never retried.
 let portableOwnerPanelModule = null;
@@ -16,7 +16,7 @@ function connectPortableOwnerPanel(panel) {
     catch (_) { ownerPanelUnavailable(panel); }
   };
   if (portableOwnerPanelModule) { attach(portableOwnerPanelModule); return; }
-  if (!portableOwnerPanelLoad) portableOwnerPanelLoad = import('./portable-host-panel.js?v=phone-r24').then(mod => {
+  if (!portableOwnerPanelLoad) portableOwnerPanelLoad = import('./portable-host-panel.js?v=phone-r25').then(mod => {
     if (!['mountPortableHostOwnerPanel','keepPortableHostOwnerPanel','disposePortableHostOwnerPanel']
       .every(key => typeof mod[key] === 'function')) return null;
     return (portableOwnerPanelModule = mod);

@@ -227,8 +227,24 @@
         return request(item.path, bodyFor(item));
     };
 
+    // Offline continuation is a local-cache permission, not a grant of host write authority.
+    const localDeviceId = () => {
+        try { return JSON.parse(global.localStorage?.getItem('xingyue_host_device_info') || 'null')?.id || null; }
+        catch (_) { return null; }
+    };
+    const hasHostWriteAuthority = (writer = state.writer) => {
+        if (!writer || writer.type !== localRole) return false;
+        if (localRole === 'desktop') return true;
+        const id = localDeviceId();
+        return Boolean(id && writer.id && writer.id === id);
+    };
+    const requiresExplicitWritingHandoff = () => localRole === 'device' && manualHandoff
+        && state.state === 'readonly' && !hasHostWriteAuthority();
     const isLocalWriter = () => {
         const writer = state.writer;
+        // A real 423 in manual mode is authoritative until the network is truly offline
+        // again or the user explicitly completes handoff. No background claim/retry.
+        if (requiresExplicitWritingHandoff()) return false;
         // 主机离线时，手机必须仍能把聊天安全写进本地队列；重连后再按版本关系合并。
         if (localRole === 'device' && (state.state === 'offline' || offlineContinuationActive)) return true;
         // iPhone 从 Safari“添加到主屏幕”后会得到新的 localStorage / IndexedDB 容器。
@@ -236,8 +252,8 @@
         if (!writer) return localRole === 'device' && !['checking', 'unpaired'].includes(state.state);
         if (writer.type !== localRole) return false;
         if (localRole === 'desktop') return true;
-        const localDeviceId = (() => { try { return JSON.parse(global.localStorage?.getItem('xingyue_host_device_info') || 'null')?.id || null; } catch (_) { return null; } })();
-        return !writer.id || !localDeviceId || writer.id === localDeviceId;
+        const id = localDeviceId();
+        return !writer.id || !id || writer.id === id;
     };
 
     const flushQueue = async () => {
@@ -442,7 +458,7 @@
         if (!current()) return state;
         // 新启动时必须先核对主机写入者；否则一个带旧队列的独立 iPhone 容器会因
         // pendingCount > 0 永远跳过状态请求，既无法交接，也无法安全补传。
-        if (pendingBeforeStatus > 0 && !['checking', 'unpaired'].includes(state.state)) return state;
+        if (pendingBeforeStatus > 0 && !['checking', 'unpaired'].includes(state.state) && !requiresExplicitWritingHandoff()) return state;
         try {
             const response = await request('/api/sync/status');
             if (!current()) return state;
@@ -457,7 +473,7 @@
             if (pendingBeforeStatus > 0 && isLocalWriter()) return flushQueue();
             const conflictCount = Math.max(Number(response.data.sync?.conflictCount || 0), queue?.getConflicts().length || 0);
             if (conflictCount) return publish({ state: 'conflict', label: `主机数据：有 ${conflictCount} 个冲突待确认`, conflictCount, pendingCount: 0 });
-            if (!isLocalWriter()) return publish({ state: 'readonly', label: (writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), writer, pendingCount: 0, conflictCount: 0, reason: '点击交接按钮后才会在本设备继续写入' });
+            if (!isLocalWriter()) return publish({ state: 'readonly', label: (writer?.type==='desktop' ? '电脑在写入 · 本入口只读' : localRole==='desktop' ? '手机在写入 · 电脑只读' : '另一手机入口在写入 · 此处只读'), writer, pendingCount: pendingBeforeStatus, conflictCount: 0, reason: '点击交接按钮后才会在本设备继续写入' });
             return publish(response.data.sync?.saved
                 ? { state: 'saved', label: `主机已保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: response.data.sync.lastSavedAt, pendingCount: 0, conflictCount: 0, reason: '' }
                 : { state: 'idle', label: `等待保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: null, pendingCount: 0, conflictCount: 0, reason: '' });
@@ -513,35 +529,52 @@
     };
 
     const claimWritingTurn = withWriterTransition(async () => {
-        const pendingBeforeHandoff = Number(await queue?.pendingCount?.() || 0);
-        if (!pendingBeforeHandoff) await beginRestore(15000);
-        const response = await request('/api/sync/handoff', {});
-        if (!response.ok || !response.data?.data) {
-            syncSuspendedUntil = 0;
-            throw new Error(response.data?.error || '设备交接失败');
-        }
-        const data = response.data.data;
-        if (pendingBeforeHandoff) {
-            publish({ state: 'saving', label: `主机数据：交接完成，正在先合并 ${pendingBeforeHandoff} 项本地内容…`, writer: response.data.writer, pendingCount: pendingBeforeHandoff });
-            await flushQueue();
-            if (await queue.pendingCount() || queue.getConflicts().length) {
-                syncSuspendedUntil = 0;
-                throw new Error('本机仍有待补传或分叉记录，已暂停用主机记录替换本机窗口');
+        const explicitMobile = localRole === 'device' && manualHandoff;
+        try {
+            const pendingBeforeHandoff = Number(await queue?.pendingCount?.() || 0);
+            if (!pendingBeforeHandoff) await beginRestore(15000);
+            const response = await request('/api/sync/handoff', {});
+            if (!response.ok || !response.data?.data) throw new Error(response.data?.error || '设备交接失败');
+            const grantedWriter = response.data.writer;
+            // For the explicit phone path, never flush on the strength of offline continuation.
+            if (explicitMobile && !hasHostWriteAuthority(grantedWriter)) throw new Error('未确认本设备写入权');
+            let finalData = response.data.data;
+            let finalWriter = grantedWriter;
+            if (pendingBeforeHandoff) {
+                publish({ state: 'saving', label: `主机数据：交接完成，正在先合并 ${pendingBeforeHandoff} 项本地内容…`, writer: grantedWriter, pendingCount: pendingBeforeHandoff });
+                await flushQueue();
+                if (await queue.pendingCount() || queue.getConflicts().length) {
+                    throw new Error('本机仍有待补传或分叉记录，已暂停用主机记录替换本机窗口');
+                }
+                // The user authorized one claim. In manual mode the post-merge read must
+                // not claim again after another device has legitimately acquired the writer.
+                const refreshed = explicitMobile ? await request('/api/device/data') : await request('/api/sync/handoff', {});
+                if (!refreshed.ok || !refreshed.data?.data) throw new Error(refreshed.data?.error || '本地内容补传后无法重新读取主机');
+                finalData = refreshed.data.data;
+                finalWriter = explicitMobile ? finalData.sync?.writer : refreshed.data.writer;
             }
-            const refreshed = await request('/api/sync/handoff', {});
-            if (!refreshed.ok || !refreshed.data?.data) throw new Error(refreshed.data?.error || '本地内容补传后无法重新读取主机');
-            response.data = refreshed.data;
-        }
-        const finalData = response.data.data;
-        const sessions = Array.isArray(finalData.sessions) ? finalData.sessions : [];
-        for (const session of sessions) {
-            if (session?.id && session?.hostRevision) queue?.setRevision(`session:${session.id}`, session.hostRevision);
-        }
-        const collectionsRevision = finalData?.collections?.hostRevision || finalData?.sync?.collectionsRevision;
-        if (collectionsRevision) queue?.setRevision('collections:singleton', collectionsRevision);
-        syncSuspendedUntil = 0;
-        publish({ state: 'saved', label: `主机数据：交接完成 · 当前在${localRole === 'desktop' ? '电脑' : '手机'}继续`, writer: response.data.writer, pendingCount: 0, conflictCount: 0, lastSavedAt: data?.sync?.lastSavedAt || new Date().toISOString(), reason: '' });
-        return finalData;
+            if (explicitMobile) {
+                if (!hasHostWriteAuthority(finalWriter)) throw new Error('交接期间主机写入权已变化，当前不替换本机窗口');
+                const status = await request('/api/sync/status');
+                const fresh = status.data?.sync;
+                if (!status.ok || !status.data?.ok || !hasHostWriteAuthority(fresh?.writer)
+                    || (finalWriter?.claimedAt && fresh.writer?.claimedAt && finalWriter.claimedAt !== fresh.writer.claimedAt)
+                    || (Number.isFinite(finalData.sync?.writes) && Number.isFinite(fresh?.writes) && finalData.sync.writes !== fresh.writes)
+                    || (finalData.sync?.lastSavedAt && fresh?.lastSavedAt && finalData.sync.lastSavedAt !== fresh.lastSavedAt)
+                    || Number(fresh?.conflictCount || 0) || Number(await queue?.pendingCount?.() || 0) || queue?.getConflicts().length) {
+                    throw new Error('主机快照或写入权尚未核对一致，请明确重试交接');
+                }
+                finalWriter = fresh.writer;
+            }
+            const sessions = Array.isArray(finalData.sessions) ? finalData.sessions : [];
+            for (const session of sessions) {
+                if (session?.id && session?.hostRevision) queue?.setRevision(`session:${session.id}`, session.hostRevision);
+            }
+            const collectionsRevision = finalData?.collections?.hostRevision || finalData?.sync?.collectionsRevision;
+            if (collectionsRevision) queue?.setRevision('collections:singleton', collectionsRevision);
+            publish({ state: 'saved', label: `主机数据：交接完成 · 当前在${localRole === 'desktop' ? '电脑' : '手机'}继续`, writer: finalWriter, pendingCount: 0, conflictCount: 0, lastSavedAt: finalData?.sync?.lastSavedAt || new Date().toISOString(), reason: '' });
+            return finalData;
+        } finally { syncSuspendedUntil = 0; }
     });
 
     const adoptHostBaseline = async data => {
@@ -576,7 +609,7 @@
     }
 
     global.XingyueHostSync = Object.freeze({
-        syncSession, syncCollections, deleteSession, syncAttachment, refreshStatus, flushQueue, acceptHost2Conflicts, beginRestore, adoptHostData, adoptHostBaseline, claimWritingTurn, isLocalWriter, hasLocalChanges, completeAuthoritativeRestore,
+        syncSession, syncCollections, deleteSession, syncAttachment, refreshStatus, flushQueue, acceptHost2Conflicts, beginRestore, adoptHostData, adoptHostBaseline, claimWritingTurn, isLocalWriter, hasHostWriteAuthority, requiresExplicitWritingHandoff, hasLocalChanges, completeAuthoritativeRestore,
         getStatus: () => ({ ...state }),
         getPendingCount: () => queue?.pendingCount() || Promise.resolve(0),
         getConflicts: () => queue?.getConflicts() || []

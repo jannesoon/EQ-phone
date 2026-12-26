@@ -315,3 +315,266 @@
         prepareUserMessageEdit
     };
 })();
+
+
+/* A7-04: local unsent TEXT only. No chat ledger, queue, model or attachment storage.
+   Separate document-owned branches + exact revision retirement avoid shared-map races.
+   Explicit clear/deletion/submission decisions are recoverable independently of React. */
+(function initXingyueTextDrafts(global) {
+    'use strict';
+    const PREFIX = 'xingyue_unsent_text_v2:';
+    const LEGACY = 'xingyue_window_drafts_v1';
+    const META = PREFIX + 'tab-view';
+    const PENDING_FALLBACK = PREFIX + 'tab-pending';
+    const enc = value => encodeURIComponent(String(value ?? ''));
+    const id = () => global.crypto?.randomUUID?.() || (Date.now().toString(36)+'-'+Math.random().toString(36).slice(2)+'-'+Math.random().toString(36).slice(2));
+    const asObject = (raw, fallback) => { try { const value=JSON.parse(raw); return value && typeof value==='object' ? value : fallback; } catch (_) { return fallback; } };
+    const storageOrNull = name => { try { return global[name] || null; } catch (_) { return null; } };
+    const recordKey=(windowId,owner)=>PREFIX+'draft:'+enc(windowId)+':'+owner;
+    const submissionKey=token=>PREFIX+'submit:'+token;
+    const epochKey=windowId=>PREFIX+'epoch:'+enc(windowId);
+    const markerKey=windowId=>PREFIX+'action:'+enc(windowId);
+    const retiredKey=rec=>PREFIX+'retired:'+enc(rec.key)+':'+enc(rec.revision);
+    const isRecord = x => x && x.v===2 && typeof x.key==='string' && typeof x.window==='string' && typeof x.text==='string' && typeof x.revision==='string' && typeof x.epoch==='string'
+        && (x.key.startsWith(PREFIX+'draft:') || x.key.startsWith(PREFIX+'submit:')) && (x.kind==='draft'||x.kind==='submission');
+    function createController({local=storageOrNull('localStorage'),tab=storageOrNull('sessionStorage'),now=()=>Date.now(),makeId=id}={}) {
+        const owner=makeId();
+        const view=new Map(), localRecords=new Map(), retired=new Set(), epochs=new Map(), markers=new Map(), versions=new Map(), opened=new Set(), pendingLookup=new Map(), boundEpochs=new Map();
+        let warning = local ? '' : '本机草稿存储不可用；当前标签内可继续输入，请在关闭前复制草稿。';
+        const get=(store,k)=>{try{return store?.getItem(k)||null}catch(_){return null}};
+        const tabGet=k=>get(tab,k);
+        const tabSet=(k,v)=>{try{if(v===null)tab?.removeItem(k);else tab?.setItem(k,v)}catch(_){}};
+        const write=(key,value)=>{
+            if(!local){warning='本机草稿存储不可用；关闭前请复制当前未发文字。';return false}
+            try{local.setItem(key,JSON.stringify(value));return true}
+            catch(_){warning='本机草稿保存受限；当前标签内仍可编辑和发送，关闭前请复制未发文字。';return false}
+        };
+        const read=key=>asObject(get(local,key),null);
+        const epoch=windowId=>{const stored=read(epochKey(windowId));return typeof stored?.token==='string'?stored.token:(epochs.get(windowId)||'')};
+        const marker=windowId=>{const stored=read(markerKey(windowId));return typeof stored?.token==='string'?stored.token:(markers.get(windowId)||'')};
+        const putRecord=record=>{localRecords.set(record.key,record);const saved=write(record.key,record);record.persisted=saved;return saved};
+        // A submitted first turn has the exact eventual session ID even if
+        // its input came from the initial anonymous composer. Old v2 records
+        // can have window='' but a valid sessionId; never route those to blank.
+        const recordWindow=record=>record.kind==='submission'?String(record.sessionId??''):record.window;
+        const valid=record=>{
+            if(!isRecord(record)||record.epoch!==epoch(record.window)||retired.has(record.key+'|'+record.revision)||read(retiredKey(record)))return false;
+            if(record.kind!=='submission')return true;
+            if(typeof record.sessionId!=='string'||!record.sessionId||typeof record.messageId!=='string'||!record.messageId)return false;
+            // An old anonymous-window submission predates any explicit deletion
+            // of its minted destination. Never recover it across that boundary.
+            return record.window===record.sessionId||epoch(record.sessionId)==='';
+        };
+        const allRecords=()=>{
+            const out=new Map(localRecords);
+            try{for(let i=0;i<(local?.length||0);i++){const k=local.key(i);if(k?.startsWith(PREFIX+'draft:')||k?.startsWith(PREFIX+'submit:')){const r=read(k);if(isRecord(r)&&r.key===k)out.set(k,r)}}}
+            catch(_){warning='本机草稿读取受限；保留当前标签内的文字。'}
+            return [...out.values()].filter(valid);
+        };
+        const list=windowId=>allRecords().filter(x=>recordWindow(x)===String(windowId??'')).sort((a,b)=>(Number(b.at)||0)-(Number(a.at)||0)||String(b.revision).localeCompare(String(a.revision)));
+        const retire=record=>{
+            if(!isRecord(record))return;
+            // Tombstones address exactly one record revision. A newer edit in another
+            // document is never removed by retirement of the old revision.
+            retired.add(record.key+'|'+record.revision);
+            const r=read(record.key);
+            const marked=write(retiredKey(record),{v:2,at:now()});
+            if(r?.revision===record.revision && record.owner===owner) {
+                try{local?.removeItem(record.key)}catch(_){}
+            }
+            if(!marked && record.owner!==owner)warning='存储受限：仅当前标签已处理，重开请核对其他本地草稿。';
+        };
+        const action=(key,kind,token=makeId())=>{markers.set(key,token);write(markerKey(key),{token,kind,at:now()});return token};
+        const bump=key=>versions.set(key,(versions.get(key)||0)+1);
+        const mirror=()=>{
+            const ordinary=[],meta={};
+            for(const [key,v] of view){
+                if(v.text) ordinary.push([key,v.text]);
+                meta[key]={expected:v.text||'',record:v.record?{key:v.record.key,revision:v.record.revision,epoch:v.record.epoch}:null,epoch:v.epoch,persisted:v.record?.persisted!==false};
+            }
+            tabSet(LEGACY,ordinary.length?JSON.stringify(ordinary):null);
+            tabSet(META,JSON.stringify(meta));
+            const fallback=[...localRecords.values()].filter(r=>r.kind==='submission'&&valid(r)&&!read(r.key));
+            tabSet(PENDING_FALLBACK,fallback.length?JSON.stringify(fallback):null);
+        };
+        const legacy=asObject(tabGet(LEGACY),[]);
+        const priorMeta=asObject(tabGet(META),{});
+        const fallback=asObject(tabGet(PENDING_FALLBACK),[]);
+        if(Array.isArray(fallback))for(const r of fallback)if(isRecord(r)&&r.kind==='submission')localRecords.set(r.key,r);
+        // Existing per-tab drafts are the only source of old text on upgrade.
+        // Old closed tabs with no sessionStorage cannot be reconstructed.
+        if(Array.isArray(legacy))for(const pair of legacy){
+            if(!Array.isArray(pair)||typeof pair[0]!=='string'||typeof pair[1]!=='string'||!pair[1])continue;
+            const [key,text]=pair,meta=priorMeta[key],ep=epoch(key);
+            if(meta?.expected===text){
+                const previous=meta.record?read(meta.record.key):null;
+                if(isRecord(previous)&&previous.revision===meta.record.revision&&valid(previous)&&recordWindow(previous)===key){
+                    boundEpochs.set(key,ep);view.set(key,{text,record:previous,epoch:ep,local:true});continue
+                }
+                // A fallback copy is useful only if storage could not retain the
+                // branch and the same epoch is still current. Never revive a retired record.
+                const oldRef=meta.record;
+                if(oldRef&&read(PREFIX+'retired:'+enc(oldRef.key)+':'+enc(oldRef.revision)))continue;
+                if(meta.epoch!==ep)continue;
+                if(previous||!oldRef||meta.persisted!==false)continue;
+            }
+            // Do not migrate a stale legacy draft into a window that was deleted by v2.
+            if(ep && (!meta || meta.epoch!==ep))continue;
+            const record={v:2,kind:'draft',key:recordKey(key,owner),owner,window:key,revision:makeId(),epoch:ep,intent:marker(key),text,at:now(),legacy:true};
+            // A v2 clear/send intent makes an old surviving tab's content an explicit
+            // recovery choice, not an automatic replacement of the current empty view.
+            if(marker(key)&&(!meta||meta.expected!==text))record.reviewLegacy=true;
+            putRecord(record);
+            if(!record.reviewLegacy){boundEpochs.set(key,ep);view.set(key,{text,record,epoch:ep,local:true});}
+        }
+        mirror();
+        const current=key=>{
+            key=String(key??'');const v=view.get(key);
+            if(v&&v.epoch===epoch(key)&&!(v.record?.kind==='submission'&&!valid(v.record)))return v;
+            if(v){view.delete(key);opened.delete(key);mirror()}
+            return {text:'',record:null,epoch:epoch(key),local:false};
+        };
+        const state=key=>{
+            key=String(key??'');const v=current(key);
+            const choices=[], seen=new Set();
+            for(const r of list(key)){
+                if(!r.text || (v.record?.key===r.key&&v.record?.revision===r.revision))continue;
+                // Do not collapse distinct uncommitted user message IDs just
+                // because their bodies match; ordinary duplicate views stay compact.
+                if(r.kind==='draft'&&((v.text&&v.text===r.text)||seen.has(r.text)))continue;
+                if(r.kind==='draft')seen.add(r.text);
+                choices.push({key:r.key,revision:r.revision,text:r.text,kind:r.kind,legacy:!!r.reviewLegacy});
+            }
+            return {text:v.text,choices,warning};
+        };
+        const acknowledgeSession=session=>{
+            const sid=String(session?.id??'');
+            if(!sid||!Array.isArray(session?.messages))return false;
+            const ids=new Set(session.messages.filter(m=>m?.role==='user'&&m.id!=null&&String(m.id)).map(m=>String(m.id)));
+            let changed=false;
+            for(const r of allRecords())if(r.kind==='submission'&&r.sessionId===sid&&ids.has(r.messageId)){
+                // The source can still exist if creating the durable submission record
+                // hit storage limits. Retire only its exact observed revision.
+                if(r.sourceRef){const source=allRecords().find(x=>x.key===r.sourceRef.key&&x.revision===r.sourceRef.revision);if(source)retire(source)}
+                retire(r);
+                // A just-verified exact submission might already be selected
+                // for recovery. Clear only that unchanged selected revision,
+                // never an independently edited ordinary draft or other window.
+                for(const [key,v] of view)if(v.record?.key===r.key&&v.record?.revision===r.revision&&v.text===r.text){
+                    view.set(key,{text:'',record:null,epoch:epoch(key),local:true});bump(key);
+                }
+                changed=true
+            }
+            if(changed)mirror();return changed;
+        };
+        const open=async (key,lookupSession)=>{
+            key=String(key??'');
+            if(!boundEpochs.has(key))boundEpochs.set(key,epoch(key));
+            if(boundEpochs.get(key)!==epoch(key))return state(key);
+            const ticket=versions.get(key)||0;
+            // Only an actually committed matching user message can retire a submission.
+            // An absent/read-failed row remains recoverable and is never re-sent.
+            for(const r of list(key).filter(x=>x.kind==='submission')){
+                if(typeof lookupSession!=='function')continue;
+                try{
+                    const session=await lookupSession(r.sessionId);
+                    if(String(session?.id??'')===r.sessionId)acknowledgeSession(session);
+                    pendingLookup.set(r.key,session?'checked':'absent')
+                }catch(_){pendingLookup.set(r.key,'unknown')}
+            }
+            if(ticket!==(versions.get(key)||0))return state(key);
+            const v=current(key);
+            if(!opened.has(key)){
+                opened.add(key);
+                if(!v.text && !v.local){
+                    const rows=list(key).filter(r=>r.kind==='draft'&&!r.reviewLegacy&&r.intent===marker(key));
+                    const unique=[...new Set(rows.map(r=>r.text))];
+                    if(unique.length===1){const r=rows[0];view.set(key,{text:r.text,record:r,epoch:r.epoch,local:false})}
+                    // Distinct simultaneous edits and uncertain submissions are shown
+                    // as choices. Do not silently choose a branch or resend anything.
+                }
+            }
+            mirror();return state(key)
+        };
+        const edit=(key,text,emptyWindow=false)=>{
+            key=String(key??'');text=String(text??'');const ep=epoch(key);
+            if(!boundEpochs.has(key))boundEpochs.set(key,ep);
+            // A document that opened the old generation never writes a deleted window back.
+            if(boundEpochs.get(key)!==ep){current(key);warning='此窗口已在其他标签删除，旧草稿不会恢复。';return state(key)}
+            const v=current(key);bump(key);opened.add(key);
+            if(!text){
+                if(v.record)retire(v.record);
+                action(key,'clear');
+                view.set(key,{text:'',record:null,epoch:ep,local:true});mirror();return state(key);
+            }
+            if(v.text===text&&v.record&&valid(v.record))return state(key);
+            const r={v:2,kind:'draft',key:recordKey(key,owner),owner,window:key,revision:makeId(),epoch:ep,intent:marker(key),text,at:now(),emptyWindow:!!emptyWindow};
+            // Copy fresh revision before retiring adopted source. Distinct concurrent
+            // newer revisions are never retired. A storage failure retains source.
+            const persisted=putRecord(r);
+            // Fresh other-tab recovery is a view, not an overwrite grant. A new independent edit remains a separate branch.
+            if(persisted&&v.local&&v.record&&v.record.key!==r.key)retire(v.record);
+            view.set(key,{text,record:r,epoch:ep,local:true});mirror();return state(key);
+        };
+        const choose=(key,recordId,revision)=>{
+            key=String(key??'');const chosen=list(key).find(r=>r.key===recordId&&r.revision===revision);
+            if(!chosen)return state(key);
+            if(!boundEpochs.has(key))boundEpochs.set(key,epoch(key));
+            if(boundEpochs.get(key)!==epoch(key))return state(key);
+            bump(key);opened.add(key);
+            // The view is bound to the actual destination generation, not
+            // the legacy blank composer's generation.
+            view.set(key,{text:chosen.text,record:chosen,epoch:epoch(key),local:true});mirror();
+            return state(key);
+        };
+        const deleteWindow=key=>{
+            key=String(key??'');const token=makeId();epochs.set(key,token);write(epochKey(key),{token,at:now()});action(key,'deleted');
+            view.delete(key);opened.add(key);bump(key);mirror();return state(key)
+        };
+        const submit=(key,sessionId,messageId,text)=>{
+            key=String(key??'');text=String(text??'');if(!text||!sessionId||!messageId)return state(key);
+            const ep=epoch(key);if(boundEpochs.has(key)&&boundEpochs.get(key)!==ep)return state(key);
+            const destination=String(sessionId),destinationEpoch=epoch(destination);
+            if((boundEpochs.has(destination)&&boundEpochs.get(destination)!==destinationEpoch)||(key!==destination&&destinationEpoch))return state(key);
+            const v=current(key);const token=makeId();
+            const record={v:2,kind:'submission',key:submissionKey(token),owner,window:destination,revision:makeId(),epoch:destinationEpoch,intent:token,text,at:now(),sessionId:destination,messageId:String(messageId),sourceRef:v.text===text&&v.record?{key:v.record.key,revision:v.record.revision}:null};
+            // Preserve source text before optimistic composer clearing. If persistent
+            // storage rejects, leave recoverable source intact and use tab fallback.
+            const saved=putRecord(record);bump(key);opened.add(key);
+            if(v.text===text){
+                if(saved){action(key,'submitted',token);if(v.record)retire(v.record)}
+                view.set(key,{text:'',record:null,epoch:ep,local:true});
+            }
+            mirror();return state(key)
+        };
+        // A reopened browser with an unsent empty session can explicitly recover
+        // it without creating a ledger entry or routing that text to a different window.
+        const orphanWindows=known=>{
+            const exclude=new Set((known||[]).map(String));
+            return [...new Set(allRecords().filter(r=>r.text&&recordWindow(r)&&!exclude.has(recordWindow(r))
+                &&(r.kind==='submission'||(r.kind==='draft'&&r.emptyWindow===true))).map(recordWindow))];
+        };
+        // Missing from the history list is not proof of a failed commit.
+        // Eagerly read only these orphan submission destinations. A missing,
+        // mismatched or unavailable read never retires the pending original.
+        const reconcileOrphanSubmissions=async (known,lookupSession)=>{
+            const orphanIds=new Set(orphanWindows(known));
+            const ids=[...new Set(allRecords().filter(r=>r.kind==='submission'&&orphanIds.has(recordWindow(r))).map(r=>r.sessionId))];
+            if(typeof lookupSession==='function')for(const sid of ids){
+                try{
+                    const session=await lookupSession(sid);
+                    if(String(session?.id??'')===sid)acknowledgeSession(session);
+                }catch(_){/* Keep original available for explicit check/recovery. */}
+            }
+            return orphanWindows(known);
+        };
+        const initial=()=>new Map([...view].filter(([,v])=>v.text).map(([k,v])=>[k,v.text]));
+        return Object.freeze({state,open,edit,choose,deleteWindow,submit,acknowledgeSession,initial,orphanWindows,reconcileOrphanSubmissions,prefix:PREFIX});
+    }
+    let active;
+    global.XingyueTextDrafts=Object.freeze({
+        createController:options=>{active=createController(options);return active},
+        acknowledgePersistedSession:session=>{try{if(active?.acknowledgeSession(session)&&typeof global.dispatchEvent==='function'&&typeof global.CustomEvent==='function')global.dispatchEvent(new global.CustomEvent('xingyue-text-draft-change'))}catch(_){}}
+    });
+})(window);
+

@@ -227,6 +227,13 @@
                     path: String(operation.path),
                     payload: operation.payload
                 };
+                // A repeat flush of the same exact pending session is a retry,
+                // not a new write. Preserve its original idempotency identity,
+                // revision, attempts and lineage even after a lost ACK.
+                if (existing && kind === 'session' && existing.kind === kind
+                    && existing.resourceKey === resourceKey && existing.resourceId === resourceId
+                    && existing.path === candidate.path && existing.operationId
+                    && valuesEqual(existing.payload, candidate.payload)) return existing;
                 const continuation = existing ? isReliableContinuation(existing, candidate) : false;
                 const previousMeta = revisionMeta()[resourceKey] || {};
                 const previousOrder = Number(existing?.queueOrder);

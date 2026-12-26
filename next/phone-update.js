@@ -23,7 +23,14 @@
     function registerPhoneWorker() {
         if (!canRegister()) return Promise.resolve(null);
         if (!registrationPromise) {
-            registrationPromise = serviceWorker.register('./phone-sw.js', { scope: './' }).catch(() => null);
+            const release = currentVersion();
+            const workerUrl = /^[a-zA-Z0-9._-]+$/.test(release)
+                ? './phone-sw.js?v=' + encodeURIComponent(release)
+                : './phone-sw.js';
+            registrationPromise = serviceWorker.register(workerUrl, { scope: './', updateViaCache: 'none' }).catch(() => {
+                registrationPromise = null;
+                return null;
+            });
         }
         return registrationPromise;
     }
@@ -36,6 +43,55 @@
     function currentVersion() {
         const value = global.XINGYUE_MOBILE_RUNTIME?.releaseVersion;
         return typeof value === 'string' ? value : '';
+    }
+
+    function offlineStatus() {
+        const worker = serviceWorker?.controller;
+        if (!worker || typeof global.MessageChannel !== 'function') return Promise.resolve(null);
+        return new Promise(resolve => {
+            const channel = new global.MessageChannel();
+            let done = false;
+            const finish = value => {
+                if (done) return;
+                done = true;
+                clearTimeout(timer);
+                channel.port1.close();
+                resolve(value || null);
+            };
+            const timer = setTimeout(() => finish(null), 4000);
+            channel.port1.onmessage = event => finish(event.data);
+            try { worker.postMessage({ type: 'PHONE_OFFLINE_STATUS' }, [channel.port2]); }
+            catch (_) { finish(null); }
+        });
+    }
+
+    // Bounded automatic retry only for static preparation. No navigation,
+    // model request, storage reset or chat gate. A later genuine online/visible
+    // event can retry a failed preparation; same-version reload is idempotent.
+    let preparationTimer = null;
+    let preparationRunning = false;
+    let preparationAttempts = 0;
+    function schedulePreparation(delay = 0) {
+        if (!canRegister() || preparationTimer != null || preparationRunning || preparationAttempts >= 3) return;
+        preparationTimer = setTimeout(async () => {
+            preparationTimer = null;
+            preparationRunning = true;
+            try {
+                const status = await offlineStatus();
+                if (status?.releaseVersion === currentVersion() && status.offlineReady === true) return;
+                const reg = await registerPhoneWorker();
+                if (reg && !reg.installing) await reg.update();
+            } catch (error) { console.warn('[星月舱] 手机离线资源准备未完成，保留现有更新路径', error); }
+            finally {
+                preparationRunning = false;
+                preparationAttempts += 1;
+            }
+            schedulePreparation(preparationAttempts === 1 ? 3000 : 6000);
+        }, delay);
+    }
+    function restartPreparation() {
+        preparationAttempts = 0;
+        schedulePreparation(0);
     }
 
     async function check() {
@@ -56,10 +112,12 @@
             : typeof manifest?.releaseVersion === 'string' ? manifest.releaseVersion : '';
         if (!latestVersion) throw new Error('手机版本清单缺少版本号，请稍后重试。');
         const current = currentVersion();
+        const status = await offlineStatus();
         return {
             currentVersion: current,
             latestVersion,
             hasUpdate: Boolean(current && current !== latestVersion),
+            offlineReady: current === latestVersion && status?.releaseVersion === current && status.offlineReady === true,
         };
     }
 
@@ -101,6 +159,7 @@
     }
 
     async function apply() {
+        const desired = (await check()).latestVersion;
         const registration = await registerPhoneWorker();
         if (!registration) throw new Error('当前环境暂不支持手机更新。');
         await registration.update();
@@ -116,11 +175,18 @@
             if (typeof worker.postMessage === 'function') worker.postMessage({ type: 'SKIP_WAITING' });
             await controllerChange;
         }
+        const status = await offlineStatus();
+        if (status?.releaseVersion !== desired || status.offlineReady !== true) throw new Error('新版离线资源尚未准备完成，请保持联网稍后再试。');
         if (typeof locationRef.reload !== 'function') throw new Error('当前页面暂不支持重新载入。');
         locationRef.reload();
         return true;
     }
 
     registerPhoneWorker();
+    schedulePreparation(1200);
+    global.addEventListener?.('online', restartPreparation);
+    global.document?.addEventListener?.('visibilitychange', () => {
+        if (global.document.visibilityState === 'visible') restartPreparation();
+    });
     global.XingyuePhoneUpdate = Object.freeze({ check, apply });
 })(window);
