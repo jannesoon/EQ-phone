@@ -9,6 +9,13 @@
     const text = (value, limit = 160000) => String(value || '').replace(/\r\n/g, '\n').trim().slice(0, limit);
     const integer = (value, fallback = 0) => Number.isFinite(Number(value)) ? Math.max(0, Math.floor(Number(value))) : fallback;
 
+    const life = () => global.XingyueRecentLife;
+    const cloudLink = item => text(item?.cloudEntryId || item?.source?.cloudEntryId || item?.metadata?.cloudEntryId || item?.metadata?.cloud_entry_id, 200);
+    const visiblePart = (item, storage = global.localStorage) => {
+        if (life()?.isRemoved?.(item)) return false;
+        const id = cloudLink(item);
+        return !id || !!life()?.filterCloudRows?.([{ id, a6ReadStamp: item.a6ReadStamp }], storage).length;
+    };
     const normalizeCard = card => ({
         cardId: text(card?.cardId, 160),
         title: text(card?.title, 300),
@@ -16,6 +23,8 @@
         level: Math.max(1, Math.min(integer(card?.level, 1), 4)),
         body: text(card?.body),
         factState: text(card?.factState, 80) || 'candidate',
+        ...(cloudLink(card) ? { cloudEntryId: cloudLink(card), a6ReadStamp: card.a6ReadStamp } : {}),
+        ...(life()?.isRemoved?.(card) ? { deletedAt: life().removalStamp(card) } : {}),
         source: {
             sourceId: text(card?.source?.sourceId, 120),
             fileName: text(card?.source?.fileName, 260),
@@ -34,6 +43,8 @@
             factStates: [...new Set((Array.isArray(module?.factStates) ? module.factStates : []).map(value => text(value, 80)).filter(Boolean))],
             cardCount: cards.length,
             contentHash: text(module?.contentHash, 128),
+            ...(cloudLink(module) ? { cloudEntryId: cloudLink(module), a6ReadStamp: module.a6ReadStamp } : {}),
+            ...(life()?.isRemoved?.(module) ? { deletedAt: life().removalStamp(module) } : {}),
             cards
         };
     };
@@ -51,6 +62,8 @@
             publishedAt: current.publishedAt || null,
             publishedBy: text(current.publishedBy, 160),
             sourceId: text(current.sourceId, 120),
+            ...(life()?.isRemoved?.(current) ? { deletedAt: life().removalStamp(current) } : {}),
+            ...(cloudLink(current) ? { cloudEntryId: cloudLink(current), a6ReadStamp: current.a6ReadStamp } : {}),
             moduleCount: modules.length,
             cardCount: modules.reduce((total, module) => total + module.cards.length, 0),
             modules
@@ -64,6 +77,9 @@
             schemaVersion: 1,
             worldbookId: 'xingyue-portable-worldbook',
             current,
+            ...(payload?.sourceMode ? { sourceMode: payload.sourceMode } : {}),
+            ...(life()?.isRemoved?.(payload) ? { deletedAt: life().removalStamp(payload) } : {}),
+            ...(cloudLink(payload) ? { cloudEntryId: cloudLink(payload), a6ReadStamp: payload.a6ReadStamp } : {}),
             pendingCandidate: payload?.pendingCandidate ? {
                 version: Math.max(current.version + 1, integer(payload.pendingCandidate.version, current.version + 1)),
                 releaseId: text(payload.pendingCandidate.releaseId, 180),
@@ -76,8 +92,19 @@
         };
     };
 
+    const viewForRead = (payload, storage = global.localStorage) => {
+        if (payload?.a6Unavailable === true || !payload?.current || !visiblePart(payload, storage) || !visiblePart(payload.current, storage)) return null;
+        // Legacy browser replicas lacked cloud record identity. Keep the bytes for recovery but
+        // don't use an unidentifiable cloud snapshot until a live read can attach a verified row ID.
+        if (payload.sourceMode === 'cloud' && !cloudLink(payload)) return null;
+        const modules = (Array.isArray(payload.current.modules) ? payload.current.modules : [])
+            .filter(module => visiblePart(module, storage)).map(module => ({
+                ...module, cards: (Array.isArray(module.cards) ? module.cards : []).filter(card => visiblePart(card, storage))
+            }));
+        return normalizePayload({ ...payload, current: { ...payload.current, modules } });
+    };
     const readCache = (storage = global.localStorage) => {
-        try { return normalizePayload(JSON.parse(storage?.getItem(STORAGE_KEY) || 'null')); }
+        try { return viewForRead(JSON.parse(storage?.getItem(STORAGE_KEY) || 'null'), storage); }
         catch (_) { return null; }
     };
 
@@ -85,9 +112,18 @@
         const normalized = normalizePayload(payload);
         if (!normalized) throw new Error('星月记忆仓副本格式不正确');
         storage?.setItem(STORAGE_KEY, JSON.stringify({ ...normalized, cachedAt: new Date().toISOString(), sourceMode }));
-        return normalized;
+        return sourceMode === 'cloud' ? { ...normalized, sourceMode } : normalized;
     };
 
+    const suppressUnverifiedCloudCache = (previous, storage = global.localStorage) => {
+        if (previous?.sourceMode !== 'cloud') return false;
+        try {
+            const saved = JSON.parse(storage?.getItem(STORAGE_KEY) || 'null');
+            if (saved?.sourceMode !== 'cloud' || cloudLink(saved) !== cloudLink(previous)) return false;
+            storage.setItem(STORAGE_KEY, JSON.stringify({ ...saved, a6Unavailable: true }));
+            return true;
+        } catch (_) { return false; }
+    };
     const compare = (left, right) => {
         const a = normalizePayload(left);
         const b = normalizePayload(right);
@@ -106,39 +142,77 @@
     };
 
     const readCloud = async repository => {
-        if (!repository) return { ok: false, error: '云书房未连接' };
-        const result = await repository.fetchEntries(CLOUD_SHELF, {
+        if (!repository?.fetchActiveEntries) return { ok: false, error: '记忆仓安全读取尚未就绪' };
+        const result = await repository.fetchActiveEntries(CLOUD_SHELF, {
             columns: 'id, shelf_type, title, content, author, source, created_at, metadata',
-            metadataContains: { xingyue_kind: CLOUD_KIND },
-            limit: 10
+            metadataContains: { xingyue_kind: CLOUD_KIND }, limit: 10
         });
         if (!result.ok) return result;
-        const candidates = (result.data || []).map(entry => ({ entry, payload: parseCloudEntry(entry) })).filter(item => item.payload)
-            .sort((left, right) => right.payload.current.version - left.payload.current.version);
+        const candidates = life().filterCloudRows(result.data).flatMap(entry => {
+            const parsed = parseCloudEntry(entry);
+            const payload = parsed && viewForRead({ ...parsed, sourceMode: 'cloud', cloudEntryId: entry.id, a6ReadStamp: entry.a6ReadStamp });
+            return payload ? [{ entry, payload }] : [];
+        }).sort((left, right) => right.payload.current.version - left.payload.current.version);
         return { ok: true, entry: candidates[0]?.entry || null, payload: candidates[0]?.payload || null, duplicates: Math.max(0, candidates.length - 1) };
     };
 
+    const syncStop = (code, error, extras = {}) => {
+        const conflict = extras.conflict === true;
+        return { ok: false, paused: !conflict, conflict, outcome: conflict ? 'conflict' : 'paused', code, error, ...extras };
+    };
+    const sameCards = (a, b) => JSON.stringify(a.current.modules) === JSON.stringify(b.current.modules);
+    const existingPublishPayload = row => {
+        try {
+            const raw = JSON.parse(row.content);
+            const meta = row.metadata;
+            const body = parseCloudEntry(row);
+            if (!body || !Number.isInteger(raw?.current?.version) || raw.current.version < 1 || !body.current.contentHash)
+                return null;
+            if (meta.version != null && Number(meta.version) !== body.current.version) return null;
+            if (meta.content_hash != null && String(meta.content_hash) !== body.current.contentHash) return null;
+            if (meta.worldbook_id != null && meta.worldbook_id !== body.worldbookId) return null;
+            return body;
+        } catch (_) { return null; }
+    };
     const publishCloud = async (repository, payload) => {
+        if (payload?.sourceMode === 'cloud' || life()?.isRemoved?.(payload) || life()?.isRemoved?.(payload?.current))
+            return syncStop('PORTABLE_NOT_HOST_ORIGIN', '不从云端副本或已移除的本地记录重新发布');
         const normalized = normalizePayload(payload);
-        if (!normalized) return { ok: false, error: '没有可发布的星月记忆仓' };
-        const cloud = await readCloud(repository);
-        if (!cloud.ok) return cloud;
-        const relation = compare(normalized, cloud.payload);
-        if (relation === null) return { ok: false, conflict: true, error: '云端与主机的记忆仓版本相同但内容不同，已停止覆盖' };
-        if (relation < 0) return { ok: false, newerCloud: true, error: '云端记忆仓版本更新，已停止用旧主机副本覆盖' };
-        if (relation === 0 && cloud.entry) return { ok: true, outcome: 'unchanged', entry: cloud.entry, payload: normalized };
+        if (!normalized || !Number.isInteger(payload?.current?.version) || payload.current.version < 1 || !normalized.current.contentHash)
+            return syncStop('PORTABLE_LOCAL_UNKNOWN', '没有可安全同步的本地记忆仓版本');
+        if (!repository?.readPortableSyncInventory || !repository?.updatePortableIfUnchanged || !repository?.insertPortableIfAbsent)
+            return syncStop('PORTABLE_GUARDED_SYNC_UNAVAILABLE', '当前连接不能保证条件写入，暂停自动同步');
+        const inventory = await repository.readPortableSyncInventory();
+        if (!inventory.ok) return inventory;
+        const active = inventory.rows.filter(item => item.state === 'active');
+        if (!active.length && inventory.rows.length)
+            return syncStop('PORTABLE_ONLY_IN_TRASH', '云端记忆仓副本在回收站；请先确认恢复，不另建副本');
+        if (active.length > 1)
+            return syncStop('PORTABLE_MULTIPLE_ACTIVE', '云端有多份有效副本，无法唯一选定，未覆盖', { conflict: true });
+        const row = active[0]?.row;
+        const current = row ? existingPublishPayload(row) : null;
+        if (row && !current) return syncStop('PORTABLE_CLOUD_UNKNOWN', '云端版本与正文无法核对，未覆盖', { conflict: true });
+        if (current) {
+            const relation = compare(normalized, current);
+            if (relation === null || (relation === 0 && !sameCards(normalized, current)))
+                return syncStop('PORTABLE_SAME_VERSION_CONFLICT', '云端与主机的版本相同但内容不同，未覆盖', { conflict: true });
+            if (relation < 0)
+                return syncStop('PORTABLE_NEWER_CLOUD', '云端记忆仓版本更新，未用旧主机副本覆盖', { conflict: true, newerCloud: true });
+            if (relation === 0) return { ok: true, outcome: 'unchanged', entry: row, payload: normalized };
+        }
         const metadata = {
-            xingyue_kind: CLOUD_KIND,
-            worldbook_id: normalized.worldbookId,
-            version: normalized.current.version,
-            content_hash: normalized.current.contentHash,
+            xingyue_kind: CLOUD_KIND, worldbook_id: normalized.worldbookId,
+            version: normalized.current.version, content_hash: normalized.current.contentHash,
             schema_version: normalized.schemaVersion
         };
-        const content = JSON.stringify(normalized);
-        const result = cloud.entry
-            ? await repository.updateEntry(cloud.entry.id, { title: CLOUD_TITLE, content, metadata })
-            : await repository.addEntry({ shelf_type: CLOUD_SHELF, title: CLOUD_TITLE, content, metadata, author: 'ethan', source: 'xingyue-portable-worldbook' });
-        return result.ok ? { ok: true, outcome: cloud.entry ? 'updated' : 'created', entry: result.data, payload: normalized } : result;
+        // Never publish current cached-cloud read bookkeeping or a previously cloud-sourced
+        // replica identity back as a portable payload.
+        const { sourceMode, cloudEntryId, a6ReadStamp, ...portable } = normalized;
+        const replacement = { title: CLOUD_TITLE, content: JSON.stringify(portable), metadata };
+        const result = row
+            ? await repository.updatePortableIfUnchanged(row, replacement)
+            : await repository.insertPortableIfAbsent(replacement);
+        return result.ok ? { ok: true, outcome: row ? 'updated' : 'created', entry: result.data, payload: normalized } : result;
     };
 
     const publishPendingCandidate = async (repository, candidate) => {
@@ -155,13 +229,14 @@
 
     const readPendingCandidates = async repository => {
         if (!repository) return { ok: false, error: '云端待同步队列未连接', items: [] };
-        const result = await repository.fetchEntries(CLOUD_SHELF, { columns: 'id,title,content,metadata,created_at', metadataContains: { xingyue_kind: PENDING_CANDIDATE_KIND }, limit: 100 });
+        if (!repository.fetchActiveEntries) return { ok: false, error: '记忆仓安全读取尚未就绪', items: [] };
+        const result = await repository.fetchActiveEntries(CLOUD_SHELF, { columns: 'id,title,content,metadata,created_at', metadataContains: { xingyue_kind: PENDING_CANDIDATE_KIND }, limit: 100 });
         if (!result.ok) return { ...result, items: [] };
         const items = (result.data || []).map(entry => { try { return { entry, candidate: JSON.parse(String(entry.content || '')) }; } catch (_) { return null; } }).filter(item => item?.candidate?.candidateId);
         return { ok: true, items };
     };
 
     global.XingyuePortableWorldbook = Object.freeze({
-        STORAGE_KEY, CLOUD_KIND, CLOUD_SHELF, PENDING_CANDIDATE_KIND, normalizePayload, readCache, saveCache, compare, readCloud, publishCloud, publishPendingCandidate, readPendingCandidates
+        STORAGE_KEY, CLOUD_KIND, CLOUD_SHELF, PENDING_CANDIDATE_KIND, normalizePayload, viewForRead, readCache, saveCache, suppressUnverifiedCloudCache, compare, readCloud, publishCloud, publishPendingCandidate, readPendingCandidates
     });
 })(window);

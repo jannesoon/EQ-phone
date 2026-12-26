@@ -1273,7 +1273,7 @@ var BUBBLE_COLORS = [{
   bg: '#dcfce7',
   hover: '#bbf7d0'
 }];
-var UPDATE_VERSION = "v9.0.0-preview.6";
+var UPDATE_VERSION = "v9.0.0-preview.7";
 // ============================================
 
 // ================= IndexedDB 工具层（用于聊天记录，突破 localStorage 5MB 限制）=================
@@ -2737,6 +2737,14 @@ function App() {
               }
               return _context19.abrupt("return");
             case 7:
+              if (!result.ok && (result.paused || result.conflict)) {
+                  setWorldbookReplicaStatus(previous => ({ ...previous,
+                      state: result.conflict ? 'conflict' : 'paused',
+                      label: result.conflict ? '云端记忆仓同步冲突' : '云端记忆仓同步已暂停',
+                      error: result.error || '无法安全同步；保留本地副本', code: result.code || ''
+                  }));
+                  return _context19.abrupt("return");
+              }
               if (result.ok) {
                 _context19.next = 9;
                 break;
@@ -2769,13 +2777,18 @@ function App() {
               }
               throw new Error(cloud.error || '云端记忆仓读取失败');
             case 18:
+              if (!cloud.payload && portableWorldbook?.sourceMode === 'cloud') {
+                window.XingyuePortableWorldbook.suppressUnverifiedCloudCache(portableWorldbook);
+                setPortableWorldbook(previous => previous === portableWorldbook ? null : previous);
+              }
               if (cloud.payload) {
                 _context19.next = 20;
                 break;
               }
               return _context19.abrupt("return");
             case 20:
-              relation = window.XingyuePortableWorldbook.compare(cloud.payload, portableWorldbook);
+              var a6VerifiedReplica = window.XingyuePortableWorldbook.viewForRead(portableWorldbook);
+              relation = window.XingyuePortableWorldbook.compare(cloud.payload, a6VerifiedReplica);
               if (!(relation === null)) {
                 _context19.next = 24;
                 break;
@@ -2789,7 +2802,7 @@ function App() {
               });
               return _context19.abrupt("return");
             case 24:
-              if (!portableWorldbook || relation > 0) {
+              if (!a6VerifiedReplica || relation > 0) {
                 restored = window.XingyuePortableWorldbook.saveCache(cloud.payload, localStorage, 'cloud');
                 setPortableWorldbook(restored);
                 setWorldbookReplicaStatus({
@@ -2832,8 +2845,22 @@ function App() {
       };
     }();
     void syncPortableWorldbook();
-    return function () {
-      cancelled = true;
+    // A cross-tab restore/reconnect refreshes only readers, never publishes a host copy again.
+    const refreshReadableReplica = () => {
+        if (desktopBridgeAvailable && worldbookReplicaStatus.sourceMode === 'host') return;
+        void syncPortableWorldbook();
+    };
+    const onConfirmedRestore = event => {
+        if (window.XingyueRecentLife?.isRestoreStorageEvent?.(event)) refreshReadableReplica();
+    };
+    window.addEventListener('online', refreshReadableReplica);
+    window.addEventListener('focus', refreshReadableReplica);
+    window.addEventListener('storage', onConfirmedRestore);
+    return () => {
+        cancelled = true;
+        window.removeEventListener('online', refreshReadableReplica);
+        window.removeEventListener('focus', refreshReadableReplica);
+        window.removeEventListener('storage', onConfirmedRestore);
     };
   }, [supabaseStatus, cloudRepository, desktopBridgeAvailable, portableWorldbook === null || portableWorldbook === void 0 || (_portableWorldbook$cu = portableWorldbook.current) === null || _portableWorldbook$cu === void 0 ? void 0 : _portableWorldbook$cu.version, portableWorldbook === null || portableWorldbook === void 0 || (_portableWorldbook$cu2 = portableWorldbook.current) === null || _portableWorldbook$cu2 === void 0 ? void 0 : _portableWorldbook$cu2.contentHash, worldbookReplicaStatus.sourceMode]);
   useEffect(function () {
@@ -3873,7 +3900,7 @@ function App() {
             if (!args.shelf && args.shelfType) args.shelf = args.shelfType;
             _context27.prev = 42;
             _context27.next = 45;
-            return cloudRepository.fetchEntries(args.shelf, {
+            return cloudRepository.fetchActiveEntries(args.shelf, {
               columns: 'id, shelf_type, title, content, author, source, created_at',
               keyword: args.keyword,
               since: /^\d{4}-\d{1,2}-\d{1,2}$/.test(String(args.date || '')) ? new Date("".concat(args.date, "T00:00:00+08:00")).toISOString() : undefined,
@@ -5611,273 +5638,138 @@ function App() {
     }
   }, [vaultUnlocked, supabaseStatus, supabaseClient]);
 
-  // ★ v8.0 云端书房内容自动注入 prompt（不依赖 tool use）
-  // 每次云端连接成功后，自动拉取最近留言/日志/日记，缓存为字符串注入 system prompt
-  var _useState101 = useState(''),
-    _useState102 = _slicedToArray(_useState101, 2),
-    vaultPromptCache = _useState102[0],
-    setVaultPromptCache = _useState102[1];
-  // ★ 2.1A Step 2：云端日记只进入候选池，经过 recent-life 独立预算筛选后才注入。
-  // 候选池保存最后一次成功同步的有限快照，断网时可降级使用；它不是整库副本。
-  var _useState103 = useState(function () {
-      try {
-        var cached = JSON.parse(localStorage.getItem('xingyue_recent_life_diary_cache_v1') || 'null');
-        return Array.isArray(cached === null || cached === void 0 ? void 0 : cached.entries) ? cached.entries.slice(0, 24) : [];
-      } catch (_) {
-        return [];
-      }
-    }),
-    _useState104 = _slicedToArray(_useState103, 2),
-    vaultRecentDiaryCandidates = _useState104[0],
-    setVaultRecentDiaryCandidates = _useState104[1];
-  var _useState105 = useState(function () {
-      try {
-        var cached = JSON.parse(localStorage.getItem('xingyue_recent_life_diary_cache_v1') || 'null');
-        return Array.isArray(cached === null || cached === void 0 ? void 0 : cached.entries) && cached.entries.length ? {
-          mode: 'cache',
-          fetchedAt: cached.cachedAt || null,
-          error: ''
-        } : {
-          mode: 'none',
-          fetchedAt: null,
-          error: ''
-        };
-      } catch (_) {
-        return {
-          mode: 'none',
-          fetchedAt: null,
-          error: ''
-        };
-      }
-    }),
-    _useState106 = _slicedToArray(_useState105, 2),
-    recentDiarySource = _useState106[0],
-    setRecentDiarySource = _useState106[1];
-  var recentDiarySourceRef = useRef(recentDiarySource);
-  useEffect(function () {
-    recentDiarySourceRef.current = recentDiarySource;
-  }, [recentDiarySource]);
-
-  // 2.1A Step 2：电脑和已配对手机都优先向主机读取云书房“最新日记”候选。
-  // 云端密钥只在主机内部使用；页面只收到经过清理的日记正文。
-  useEffect(function () {
-    var _window$XingyueAgentC9;
-    if (localAgentStatus.state !== 'online' || !((_window$XingyueAgentC9 = window.XingyueAgentClient) !== null && _window$XingyueAgentC9 !== void 0 && _window$XingyueAgentC9.createRecentLifeClient)) return;
-    var cancelled = false;
-    window.XingyueAgentClient.createRecentLifeClient().readLatestDiaries().then(function (result) {
-      if (cancelled) return;
-      var entries = Array.isArray(result === null || result === void 0 ? void 0 : result.entries) ? result.entries.slice(0, 24) : [];
-      var status = {
-        mode: 'host-cloud-live',
-        fetchedAt: (result === null || result === void 0 ? void 0 : result.fetchedAt) || new Date().toISOString(),
-        error: ''
-      };
-      setVaultRecentDiaryCandidates(entries);
+  // 2.1A memory prefetch: rows (not rendered text) are cached and checked again at send time.
+  const a6DiaryRead = window.XingyueRecentLife;
+  const [vaultPromptRows, setVaultPromptRows] = useState(null);
+  const [vaultRecentDiaryCandidates, setVaultRecentDiaryCandidates] = useState(() => a6DiaryRead.readDiaryCache().entries);
+  const [recentDiarySource, setRecentDiarySource] = useState(() => {
+      const { mode, fetchedAt, error } = a6DiaryRead.readDiaryCache();
+      return { mode, fetchedAt, error };
+  });
+  const recentDiarySourceRef = useRef(recentDiarySource);
+  const a6AcceptDiary = (entries, mode, fetchedAt) => {
+      const status = { mode, fetchedAt: fetchedAt || new Date().toISOString(), error: '' };
+      recentDiarySourceRef.current = status;
+      setVaultRecentDiaryCandidates(a6DiaryRead.saveDiaryCache(entries, status));
       setRecentDiarySource(status);
-      try {
-        localStorage.setItem('xingyue_recent_life_diary_cache_v1', JSON.stringify({
-          cachedAt: status.fetchedAt,
-          sourceMode: status.mode,
-          entries: entries
-        }));
-      } catch (_) {}
-      console.log("[\u8FD1\u671F\u751F\u6D3B\u5C42] \u4E3B\u673A\u5B9E\u65F6\u8BFB\u53D6\u4E91\u7AEF\u65E5\u8BB0\u5019\u9009 ".concat(entries.length, " \u6761"));
-    })["catch"](function (error) {
-      if (cancelled) return;
-      setRecentDiarySource(function (previous) {
-        return _objectSpread(_objectSpread({}, previous), {}, {
-          error: (error === null || error === void 0 ? void 0 : error.message) || '主机云端读取失败'
-        });
+  };
+  const a6ApplySourceRead = (result, mode, ticket) => {
+      if (!Array.isArray(result?.entries)) throw new Error('日记读取格式不正确');
+      const entries = a6DiaryRead.observeCloudRows(result.entries, {
+          ticket, removedIds: result.removedIds,
+      authoritative: result.memoryReadVersion === 1 || (mode === 'mobile-cloud-live' && result.verifiedManagedActiveRead === true)
       });
-      console.warn('[近期生活层] 主机实时读取失败，保留最后同步缓存', error);
-    });
-    return function () {
-      cancelled = true;
-    };
+      if (result.complete === false) {
+          // Do not discard still-valid fallback rows on a partial remote failure.
+          setVaultRecentDiaryCandidates(previous => a6DiaryRead.saveDiaryCache(previous, recentDiarySourceRef.current));
+          setRecentDiarySource(previous => ({ ...previous, error: result.warning || '云书房部分读取失败' }));
+          return;
+      }
+      a6AcceptDiary(entries, mode, result.fetchedAt);
+  };
+  useEffect(() => {
+      const refreshReadView = () => {
+          setVaultRecentDiaryCandidates(previous => a6DiaryRead.filterCloudRows(previous));
+          const portable = window.XingyuePortableWorldbook;
+          if (portable?.viewForRead) setPortableWorldbook(previous => previous && portable.viewForRead(previous));
+      };
+      const handleStorage = event => { if (a6DiaryRead.isCloudMarkStorageKey(event.key)) refreshReadView(); };
+      window.addEventListener('storage', handleStorage);
+      window.addEventListener(a6DiaryRead.MEMORY_MARK_EVENT, refreshReadView);
+      return () => {
+          window.removeEventListener('storage', handleStorage);
+          window.removeEventListener(a6DiaryRead.MEMORY_MARK_EVENT, refreshReadView);
+      };
+  }, []);
+  useEffect(() => {
+      if (localAgentStatus.state !== 'online' || !window.XingyueAgentClient?.createRecentLifeClient) return;
+      let cancelled = false, sequence = 0;
+      const refresh = () => {
+          const current = ++sequence;
+          const ticket = a6DiaryRead.beginCloudObservation();
+          return Promise.resolve().then(() => window.XingyueAgentClient.createRecentLifeClient().readLatestDiaries()).then(result => {
+              if (cancelled || current !== sequence) return;
+              a6ApplySourceRead(result, 'host-cloud-live', ticket);
+          }).catch(error => {
+              if (cancelled || current !== sequence) return;
+              setRecentDiarySource(previous => ({ ...previous, error: error?.message || '主机云端读取失败' }));
+          });
+      };
+      void refresh();
+      const onRestore = event => { if (a6DiaryRead.isRestoreStorageEvent(event)) void refresh(); };
+      window.addEventListener('online', refresh);
+      window.addEventListener('focus', refresh);
+      window.addEventListener('storage', onRestore);
+      return () => { cancelled = true; window.removeEventListener('online', refresh); window.removeEventListener('focus', refresh); window.removeEventListener('storage', onRestore); };
   }, [localAgentStatus.state]);
 
-  // The phone reuses the book password session; pairing alone is a separate connection.
-  useEffect(function () {
-    if (!mobileDiaryClient || localAgentStatus.state === 'online') return;
-    var cancelled = false;
-    var sequence = 0;
-    var refresh = /*#__PURE__*/function () {
-      var _ref47 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee33() {
-        var current, result;
-        return _regeneratorRuntime().wrap(function _callee33$(_context33) {
-          while (1) switch (_context33.prev = _context33.next) {
-            case 0:
-              current = ++sequence;
-              _context33.prev = 1;
-              _context33.next = 4;
-              return mobileDiaryClient.readLatestDiaries();
-            case 4:
-              result = _context33.sent;
-              if (!(cancelled || current !== sequence)) {
-                _context33.next = 7;
-                break;
-              }
-              return _context33.abrupt("return");
-            case 7:
+  // 手机受管渠道从现有登录读取。刷新独立运行，发送只读最近接受的本机快照。
+  useEffect(() => {
+      if (!mobileDiaryClient || localAgentStatus.state === 'online') return;
+      let cancelled = false, sequence = 0;
+      const refresh = async () => {
+          const current = ++sequence;
+          const ticket = a6DiaryRead.beginCloudObservation();
+          try {
+              const result = await mobileDiaryClient.readLatestDiaries();
+              if (cancelled || current !== sequence) return;
+              a6ApplySourceRead(result, 'mobile-cloud-live', ticket);
               setMobileDiaryConnected(true);
-              setVaultRecentDiaryCandidates(result.entries.slice(0, 24));
-              setRecentDiarySource({
-                mode: 'mobile-cloud-live',
-                fetchedAt: new Date().toISOString(),
-                error: ''
-              });
-              _context33.next = 15;
-              break;
-            case 12:
-              _context33.prev = 12;
-              _context33.t0 = _context33["catch"](1);
-              if (!cancelled && current === sequence) setMobileDiaryConnected(false);
-            case 15:
-            case "end":
-              return _context33.stop();
+          } catch (_) {
+              if (!cancelled && current === sequence) {
+                  setMobileDiaryConnected(false);
+                  if (recentDiarySourceRef.current.mode === 'mobile-cloud-live')
+                      recentDiarySourceRef.current = { ...recentDiarySourceRef.current, mode: 'cache' };
+              }
           }
-        }, _callee33, null, [[1, 12]]);
-      }));
-      return function refresh() {
-        return _ref47.apply(this, arguments);
       };
-    }();
-    var onStorage = function onStorage(event) {
-      if (!event.key || event.key.startsWith('yunshufang.session.v1')) void refresh();
-    };
-    void refresh();
-    window.addEventListener('storage', onStorage);
-    window.addEventListener('focus', refresh);
-    return function () {
-      cancelled = true;
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener('focus', refresh);
-    };
+      const onStorage = event => { if (!event.key || event.key.startsWith('yunshufang.session.v1') || a6DiaryRead.isRestoreStorageEvent(event)) void refresh(); };
+      void refresh();
+      window.addEventListener('storage', onStorage);
+      window.addEventListener('online', refresh);
+      window.addEventListener('focus', refresh);
+      return () => {
+          cancelled = true;
+          window.removeEventListener('storage', onStorage);
+          window.removeEventListener('online', refresh);
+          window.removeEventListener('focus', refresh);
+      };
   }, [mobileDiaryClient, mobileView, localAgentStatus.state]);
 
-  // ★ v8.0-alpha+patch-20260524b：防 VAULT 写入重复
-  // 记录本会话最近 5 条 VAULT 写入，下一轮 system prompt 会提示逸辰已经记过的主题
-  // 用 ref 不用 state——避免每次写入触发 re-render；本会话内存有效，换会话自动清空
-  var recentVaultWritesRef = useRef([]); // [{shelf, title, contentPreview, ts}]
-  useEffect(function () {
-    if (supabaseStatus !== 'connected' || !cloudRepository) return;
-    var loadVaultForPrompt = /*#__PURE__*/function () {
-      var _ref48 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee34() {
-        var cloudInjectEnabled, startup, boardData, diaryData, worklogData, anchorData, cache, fmtFull, anchorNames, diaryCandidates, cachedAt, _iterator5, _step5, shelf, entries;
-        return _regeneratorRuntime().wrap(function _callee34$(_context34) {
-          while (1) switch (_context34.prev = _context34.next) {
-            case 0:
-              // ★ v8.0-alpha+patch-20260523：尊重开关。默认开启。
-              cloudInjectEnabled = localStorage.getItem('xingyue_cloud_inject_enabled');
-              if (!(cloudInjectEnabled === 'false')) {
-                _context34.next = 5;
-                break;
-              }
-              setVaultPromptCache('');
-              console.log('[星月舱 v8.0] 云端记忆注入已关闭（用户设置）');
-              return _context34.abrupt("return");
-            case 5:
-              _context34.prev = 5;
-              _context34.next = 8;
-              return cloudRepository.loadStartupMemory();
-            case 8:
-              startup = _context34.sent;
-              if (startup.ok) {
-                _context34.next = 11;
-                break;
-              }
-              throw new Error(startup.error);
-            case 11:
-              boardData = startup.active.board;
-              diaryData = startup.active.diary;
-              worklogData = startup.active.worklog;
-              anchorData = startup.anchors;
-              cache = '';
-              fmtFull = function fmtFull(e) {
-                return "".concat(e.title || '(无标题)', " | \u4F5C\u8005:").concat(e.author, " | ").concat(new Date(e.created_at).toLocaleString('zh-CN', {
-                  timeZone: 'Asia/Shanghai'
-                }), "\n").concat(e.content || '');
-              };
-              anchorNames = {
-                pp: 'PP 人设档案',
-                contract: '关系契约',
-                'about-qiqi': '关于柒柒',
-                covenant: '公约'
-              };
-              diaryCandidates = Array.isArray(diaryData) ? diaryData.slice(0, 24) : []; // 浏览器直连只作兼容回退；主机实时读取成功后，不再用较弱来源覆盖它。
-              if (recentDiarySourceRef.current.mode !== 'host-cloud-live') {
-                cachedAt = new Date().toISOString();
-                setVaultRecentDiaryCandidates(diaryCandidates);
-                setRecentDiarySource({
-                  mode: 'browser-cloud-live',
-                  fetchedAt: cachedAt,
-                  error: ''
-                });
-                try {
-                  localStorage.setItem('xingyue_recent_life_diary_cache_v1', JSON.stringify({
-                    cachedAt: cachedAt,
-                    sourceMode: 'browser-cloud-live',
-                    entries: diaryCandidates
-                  }));
-                } catch (_) {}
-              }
-              // 2.1A：云书房 pp 只作只读副本与历史来源，正式身份只由主机身份核心注入。
-              _iterator5 = _createForOfIteratorHelper(window.XingyueCloudLibrary.FIXED_ANCHOR_SHELVES.filter(function (shelf) {
-                return shelf !== 'pp';
-              }));
-              try {
-                for (_iterator5.s(); !(_step5 = _iterator5.n()).done;) {
-                  shelf = _step5.value;
-                  entries = anchorData[shelf] || [];
-                  if (entries.length > 0) cache += "\n\n\u3010\u56FA\u5B9A\u951A\u70B9 \xB7 ".concat(anchorNames[shelf], "\u3011\n").concat(entries.map(fmtFull).join('\n---\n'));
-                }
-                // 24h 内 board 留言
-              } catch (err) {
-                _iterator5.e(err);
-              } finally {
-                _iterator5.f();
-              }
-              if ((boardData === null || boardData === void 0 ? void 0 : boardData.length) > 0) {
-                cache += "\n\n\u3010\u7559\u8A00\u677F \xB7 \u8FD1 24 \u5C0F\u65F6\uFF08".concat(boardData.length, " \u6761\uFF09\u3011\n").concat(window.XingyueChatClient.limitActivity(boardData, fmtFull, 1600));
-              }
-              // diary 不再拼进旧 runtime 缓存；由 recent-life 动态筛选，避免固定篇数与重复注入。
-              // 工作日志 3 条
-              if ((worklogData === null || worklogData === void 0 ? void 0 : worklogData.length) > 0) {
-                cache += "\n\n\u3010\u5DE5\u4F5C\u65E5\u5FD7 \xB7 \u6700\u8FD1 ".concat(worklogData.length, " \u6761\u3011\n").concat(window.XingyueChatClient.limitActivity(worklogData, fmtFull, 800));
-              }
-              if (cache) {
-                setVaultPromptCache(cache);
-                console.log('[星月舱 v8.0] 云端书房内容已缓存：' + "\u975E PP \u56FA\u5B9A\u951A\u70B9 ".concat(Object.entries(anchorData).filter(function (_ref49) {
-                  var _ref50 = _slicedToArray(_ref49, 1),
-                    shelf = _ref50[0];
-                  return shelf !== 'pp';
-                }).reduce(function (n, _ref51) {
-                  var _ref52 = _slicedToArray(_ref51, 2),
-                    rows = _ref52[1];
-                  return n + rows.length;
-                }, 0), ", ") + "board ".concat((boardData === null || boardData === void 0 ? void 0 : boardData.length) || 0, " (24h), ") + "diary \u5019\u9009 ".concat(diaryCandidates.length, "\uFF08\u7531 recent-life \u7B5B\u9009\uFF09, ") + "worklog ".concat((worklogData === null || worklogData === void 0 ? void 0 : worklogData.length) || 0));
-              } else {
-                setVaultPromptCache('');
-                console.log('[星月舱 v8.0] 云端书房暂无内容');
-              }
-              _context34.next = 30;
-              break;
-            case 27:
-              _context34.prev = 27;
-              _context34.t0 = _context34["catch"](5);
-              console.error('[星月舱 v8.0] 云端内容拉取失败', _context34.t0);
-            case 30:
-            case "end":
-              return _context34.stop();
+  const recentVaultWritesRef = useRef([]);
+  useEffect(() => {
+      if (supabaseStatus !== 'connected' || !cloudRepository) return;
+      let cancelled = false, sequence = 0;
+      const loadVaultForPrompt = async () => {
+          const current = ++sequence;
+          if (localStorage.getItem('xingyue_cloud_inject_enabled') === 'false') {
+              setVaultPromptRows(null);
+              return;
           }
-        }, _callee34, null, [[5, 27]]);
-      }));
-      return function loadVaultForPrompt() {
-        return _ref48.apply(this, arguments);
+          try {
+              const startup = await cloudRepository.loadStartupMemory();
+              if (cancelled || current !== sequence) return;
+              if (!startup.ok) throw new Error(startup.error);
+              setVaultPromptRows(startup);
+              const hostPreferred = localAgentStatus.state === 'online' && recentDiarySourceRef.current.mode === 'host-cloud-live';
+              const mobilePreferred = mobileDiaryConnected && recentDiarySourceRef.current.mode === 'mobile-cloud-live';
+              if (!hostPreferred && !mobilePreferred) a6AcceptDiary(startup.active.diary, 'browser-cloud-live');
+          } catch (error) {
+              if (!cancelled && current === sequence) console.warn('[近期生活层] 旧直连刷新失败，保留经过标记校验的缓存', error);
+          }
       };
-    }();
-    loadVaultForPrompt();
-  }, [supabaseStatus, cloudRepository]);
+      void loadVaultForPrompt();
+      const onRestore = event => { if (a6DiaryRead.isRestoreStorageEvent(event)) void loadVaultForPrompt(); };
+      window.addEventListener('online', loadVaultForPrompt);
+      window.addEventListener('focus', loadVaultForPrompt);
+      window.addEventListener('storage', onRestore);
+      return () => {
+          cancelled = true;
+          window.removeEventListener('online', loadVaultForPrompt);
+          window.removeEventListener('focus', loadVaultForPrompt);
+          window.removeEventListener('storage', onRestore);
+      };
+  }, [supabaseStatus, cloudRepository, localAgentStatus.state, mobileDiaryConnected]);
 
   // 切换书架时,如果该架子还没加载内容,自动加载
   useEffect(function () {
@@ -7324,6 +7216,36 @@ const a4RollbackRef = useRef(null);
       }))
     };
   };
+  var _a6HandoffState = useState(''),
+    _a6HandoffState2 = _slicedToArray(_a6HandoffState, 2),
+    hostHandoffPhase = _a6HandoffState2[0],
+    setHostHandoffPhase = _a6HandoffState2[1];
+  var hostHandoffNeedsRetry = hostHandoffPhase === 'retry';
+  var hostSyncDisplayLabel = hostHandoffPhase === 'pending' ? '正在核对交接数据，当前输入和草稿已保留' : hostHandoffNeedsRetry ? '交接未完成，请确认后重试' : hostSyncStatus.label;
+  var hostSnapshotOrder = useRef({
+    epoch: 0,
+    commits: Promise.resolve(),
+    localReady: false,
+    claiming: false,
+    needsRetry: false
+  });
+  var queueHostSnapshotCommit = function queueHostSnapshotCommit(run) {
+    var order = hostSnapshotOrder.current;
+    var task = order.commits.then(run);
+    order.commits = task["catch"](function () {});
+    return task;
+  };
+  var isCurrentHostRead = function isCurrentHostRead(epoch) {
+    var order = hostSnapshotOrder.current;
+    return order.epoch === epoch && !order.needsRetry;
+  };
+  var hostHandoffBlocksWriting = function hostHandoffBlocksWriting() {
+    return !desktopBridgeAvailable && (hostSnapshotOrder.current.claiming || hostSnapshotOrder.current.needsRetry);
+  };
+  var finishLocalStorageInit = function finishLocalStorageInit() {
+    isInitializedRef.current = true;
+    setStorageInitialized(true);
+  };
   useEffect(function () {
     var storedConfig = localStorage.getItem('gemini_app_config');
     if (storedConfig) {
@@ -7349,294 +7271,344 @@ const a4RollbackRef = useRef(null);
     if (storedLTM) setLongTermMemories(JSON.parse(storedLTM));
     var storedJIC = localStorage.getItem('xingyue_journal_inject_count');
     if (storedJIC) setJournalInjectCount(parseInt(storedJIC) || 5);
-    // 先迁移旧的 localStorage 记录到 IndexedDB，再读取
-    migrateSessionsFromLocalStorage().then(function () {
-      idbGetAllSessions().then(/*#__PURE__*/function () {
-        var _ref64 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee43(localSessions) {
-          var sessions, pendingStreamGuardIds, recoverableStreamGuardIds, guardedStreamGuardIds, pendingStreamSessions, recoverableStreamSessions, cachedSessions, _window$XingyueHostSy6, _window$XingyueHostSy7, pendingSyncCount, _window$XingyueAgentC14, hostData, rawHostSessions, localById, hostById, localExtensions, localDivergences, _iterator6, _step6, localSession, relation, hostSessions, _window$XingyueHostSy8, _window$XingyueHostSy9, _window$XingyueHostSy10, _window$XingyueHostSy11, _window$XingyueHostSy12, _window$XingyueHostSy13, _window$XingyueHostSy16, _window$XingyueHostSy17, _window$XingyueHostSy18, _window$XingyueHostSy19, remaining, retainedArchived, _window$XingyueHostSy20, _retainedArchived, startupSyncable, lastKnownCount, currentCount, suspiciousLoss;
-          return _regeneratorRuntime().wrap(function _callee43$(_context43) {
-            while (1) switch (_context43.prev = _context43.next) {
-              case 0:
-                sessions = localSessions || [];
-                pendingStreamGuardIds = readPendingStreamGuardIds();
-                recoverableStreamGuardIds = readRecoverableStreamGuardIds();
-                guardedStreamGuardIds = new Set([].concat(_toConsumableArray(pendingStreamGuardIds), _toConsumableArray(recoverableStreamGuardIds)));
-                pendingStreamSessions = sessions.filter(function (session) {
-                  return pendingStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
-                });
-                recoverableStreamSessions = sessions.filter(function (session) {
-                  return recoverableStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
-                });
-                if (pendingStreamSessions.length > 0) {
-                  console.warn('[星月舱] 启动时发现未完成的流式会话，暂不向主机同步或用主机覆盖', pendingStreamSessions.map(function (session) {
-                    return session.id;
-                  }));
-                  showToast("\u26A0\uFE0F \u6709 ".concat(pendingStreamSessions.length, " \u4E2A\u56DE\u590D\u5C1A\u672A\u5B8C\u6210\uFF0C\u5DF2\u6682\u505C\u4E3B\u673A\u5408\u5E76\uFF1B\u8BF7\u7EE7\u7EED\u751F\u6210\u6216\u5148\u5BFC\u51FA\u672C\u673A\u6570\u636E"));
-                }
-                if (recoverableStreamSessions.length > 0) {
-                  console.warn('[星月舱] 启动时发现已超时的流式草稿，保留本机分叉并允许继续聊天或交接', recoverableStreamSessions.map(function (session) {
-                    return session.id;
-                  }));
-                  showToast("\u26A0\uFE0F \u6709 ".concat(recoverableStreamSessions.length, " \u4E2A\u6D41\u5F0F\u8349\u7A3F\u5DF2\u8F6C\u4E3A\u53EF\u6062\u590D\u5206\u53C9\uFF1B\u672C\u673A\u5185\u5BB9\u6682\u4E0D\u88AB\u65E7\u4E3B\u673A\u8986\u76D6"));
-                }
-                sessions.forEach(rememberSessionMetadata);
-                console.log('[星月舱] 从 IndexedDB 读取会话:', sessions.length, '条');
-                if (!desktopBridgeAvailable && sessions.length > 0) {
-                  cachedSessions = upsertSessionList(sessions);
-                  setHistorySessions(cachedSessions);
-                  console.log('[星月舱] 手机先显示本机缓存中的活跃窗口，主机核对完成前保持只读');
-                }
-                _context43.prev = 11;
-                _context43.t0 = Number;
-                _context43.next = 15;
-                return (_window$XingyueHostSy6 = window.XingyueHostSync) === null || _window$XingyueHostSy6 === void 0 || (_window$XingyueHostSy7 = _window$XingyueHostSy6.getPendingCount) === null || _window$XingyueHostSy7 === void 0 ? void 0 : _window$XingyueHostSy7.call(_window$XingyueHostSy6);
-              case 15:
-                _context43.t1 = _context43.sent;
-                if (_context43.t1) {
-                  _context43.next = 18;
-                  break;
-                }
-                _context43.t1 = 0;
-              case 18:
-                _context43.t2 = _context43.t1;
-                pendingSyncCount = (0, _context43.t0)(_context43.t2);
-                if (!(pendingSyncCount === 0)) {
-                  _context43.next = 102;
-                  break;
-                }
-                _context43.next = 23;
-                return (_window$XingyueAgentC14 = window.XingyueAgentClient) === null || _window$XingyueAgentC14 === void 0 || (_window$XingyueAgentC14 = _window$XingyueAgentC14.createDeviceClient()) === null || _window$XingyueAgentC14 === void 0 ? void 0 : _window$XingyueAgentC14.readHostData();
-              case 23:
-                hostData = _context43.sent;
-                applyHostCollectionsBaseline(hostData);
-                if (hostData !== null && hostData !== void 0 && hostData.memoryGovernance) {
-                  setMemoryGovernance(hostData.memoryGovernance);
-                  localStorage.setItem('xingyue_memory_governance_summary', JSON.stringify(hostData.memoryGovernance));
-                }
-                rawHostSessions = Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions) ? hostData.sessions : [];
-                rawHostSessions.forEach(rememberSessionMetadata);
-                localById = new Map(sessions.map(function (session) {
-                  return [String(session.id), session];
-                }));
-                hostById = new Map(rawHostSessions.map(function (session) {
-                  return [String(session.id), session];
-                }));
-                localExtensions = [];
-                localDivergences = []; // 持久化标记覆盖浏览器崩溃/刷新后的内存丢失：未完成流式会话
-                // 不能被启动 reconcile 当作普通本地尾段自动接回主机。
-                localDivergences.push.apply(localDivergences, _toConsumableArray(sessions.filter(function (session) {
-                  return guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
-                })));
-                if (desktopBridgeAvailable) {
-                  _context43.next = 53;
-                  break;
-                }
-                _iterator6 = _createForOfIteratorHelper(sessions.filter(function (session) {
-                  return (session === null || session === void 0 ? void 0 : session.archived) !== true;
-                }));
-                _context43.prev = 35;
-                _iterator6.s();
-              case 37:
-                if ((_step6 = _iterator6.n()).done) {
-                  _context43.next = 45;
-                  break;
-                }
-                localSession = _step6.value;
-                if (!guardedStreamGuardIds.has(String(localSession.id))) {
-                  _context43.next = 41;
-                  break;
-                }
-                return _context43.abrupt("continue", 43);
-              case 41:
-                relation = compareSessionSequence(hostById.get(String(localSession.id)), localSession);
-                if (relation === 'local-only' || relation === 'local-extension') localExtensions.push(localSession);else if (relation === 'diverged') localDivergences.push(localSession);
-              case 43:
-                _context43.next = 37;
-                break;
-              case 45:
-                _context43.next = 50;
-                break;
-              case 47:
-                _context43.prev = 47;
-                _context43.t3 = _context43["catch"](35);
-                _iterator6.e(_context43.t3);
-              case 50:
-                _context43.prev = 50;
-                _iterator6.f();
-                return _context43.finish(50);
-              case 53:
-                hostSessions = rawHostSessions.map(function (session) {
-                  var _ref65 = session || {},
-                    hostRevision = _ref65.hostRevision,
-                    hostSavedAt = _ref65.hostSavedAt,
-                    syncSource = _ref65.syncSource,
-                    localSession = _objectWithoutProperties(_ref65, _excluded2);
-                  var preserved = preserveLocalImagesInHostSession(localSession, localById.get(String(localSession.id)));
-                  return preserveSessionMetadata(a4SessionCreation.stampSessionCreation(preserved,localSession), localById.get(String(localSession.id)));
-                });
-                if (!Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions)) {
-                  _context43.next = 101;
-                  break;
-                }
-                if (!(localDivergences.length > 0)) {
-                  _context43.next = 60;
-                  break;
-                }
-                console.warn('[星月舱] 检测到未入队的手机分叉，保留手机本地内容并拒绝主机覆盖', localDivergences.map(function (session) {
+    // 本机初始化和主机 GET 独立：未返回的普通读取不占据落盘顺序。
+    var startupEpoch = hostSnapshotOrder.current.epoch;
+    migrateSessionsFromLocalStorage().then(idbGetAllSessions).then(/*#__PURE__*/function () {
+      var _ref = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee2(localSessions) {
+        var sessions, pendingStreamGuardIds, recoverableStreamGuardIds, guardedStreamGuardIds, pendingStreamSessions, recoverableStreamSessions, cachedSessions, pendingSyncCount, hostData, readError, _window$XingyueHostSy, _window$XingyueHostSy2, _window$XingyueAgentC;
+        return _regeneratorRuntime().wrap(function _callee2$(_context2) {
+          while (1) switch (_context2.prev = _context2.next) {
+            case 0:
+              sessions = localSessions || [];
+              pendingStreamGuardIds = readPendingStreamGuardIds();
+              recoverableStreamGuardIds = readRecoverableStreamGuardIds();
+              guardedStreamGuardIds = new Set([].concat(_toConsumableArray(pendingStreamGuardIds), _toConsumableArray(recoverableStreamGuardIds)));
+              pendingStreamSessions = sessions.filter(function (session) {
+                return pendingStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
+              });
+              recoverableStreamSessions = sessions.filter(function (session) {
+                return recoverableStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
+              });
+              if (pendingStreamSessions.length > 0) {
+                console.warn('[星月舱] 启动时发现未完成的流式会话，暂不向主机同步或用主机覆盖', pendingStreamSessions.map(function (session) {
                   return session.id;
                 }));
-                showToast("\u26A0\uFE0F \u624B\u673A\u6709 ".concat(localDivergences.length, " \u4E2A\u672A\u540C\u6B65\u5206\u53C9\uFF0C\u5DF2\u963B\u6B62\u65E7\u4E3B\u673A\u8986\u76D6\uFF1B\u8BF7\u7ACB\u5373\u5BFC\u51FA\u6570\u636E"));
-                _context43.next = 99;
-                break;
-              case 60:
-                if (!(localExtensions.length > 0)) {
-                  _context43.next = 91;
-                  break;
-                }
-                _context43.next = 63;
-                return (_window$XingyueHostSy8 = window.XingyueHostSync) === null || _window$XingyueHostSy8 === void 0 || (_window$XingyueHostSy9 = _window$XingyueHostSy8.refreshStatus) === null || _window$XingyueHostSy9 === void 0 ? void 0 : _window$XingyueHostSy9.call(_window$XingyueHostSy8);
-              case 63:
-                if ((_window$XingyueHostSy10 = window.XingyueHostSync) !== null && _window$XingyueHostSy10 !== void 0 && (_window$XingyueHostSy11 = _window$XingyueHostSy10.isLocalWriter) !== null && _window$XingyueHostSy11 !== void 0 && _window$XingyueHostSy11.call(_window$XingyueHostSy10)) {
-                  _context43.next = 68;
-                  break;
-                }
-                console.warn('[星月舱] 手机存在未同步尾段，但当前不是写入设备；保留本地内容等待明确交接');
-                showToast("\u26A0\uFE0F \u624B\u673A\u4FDD\u7559\u4E86 ".concat(localExtensions.length, " \u4E2A\u8F83\u65B0\u7A97\u53E3\uFF0C\u8BF7\u5148\u5B8C\u6210\u8BBE\u5907\u4EA4\u63A5"));
-                _context43.next = 89;
-                break;
-              case 68:
-                _context43.next = 70;
-                return (_window$XingyueHostSy12 = window.XingyueHostSync) === null || _window$XingyueHostSy12 === void 0 || (_window$XingyueHostSy13 = _window$XingyueHostSy12.adoptHostBaseline) === null || _window$XingyueHostSy13 === void 0 ? void 0 : _window$XingyueHostSy13.call(_window$XingyueHostSy12, hostData);
-              case 70:
-                _context43.next = 72;
-                return Promise.all(localExtensions.map(function (session) {
-                  var _window$XingyueHostSy14, _window$XingyueHostSy15;
-                  return (_window$XingyueHostSy14 = window.XingyueHostSync) === null || _window$XingyueHostSy14 === void 0 || (_window$XingyueHostSy15 = _window$XingyueHostSy14.syncSession) === null || _window$XingyueHostSy15 === void 0 ? void 0 : _window$XingyueHostSy15.call(_window$XingyueHostSy14, session, {
-                    immediate: true
-                  });
+                showToast("\u26A0\uFE0F \u6709 ".concat(pendingStreamSessions.length, " \u4E2A\u56DE\u590D\u5C1A\u672A\u5B8C\u6210\uFF0C\u5DF2\u6682\u505C\u4E3B\u673A\u5408\u5E76\uFF1B\u8BF7\u7EE7\u7EED\u751F\u6210\u6216\u5148\u5BFC\u51FA\u672C\u673A\u6570\u636E"));
+              }
+              if (recoverableStreamSessions.length > 0) {
+                console.warn('[星月舱] 启动时发现已超时的流式草稿，保留本机分叉并允许继续聊天或交接', recoverableStreamSessions.map(function (session) {
+                  return session.id;
                 }));
-              case 72:
-                _context43.next = 74;
-                return (_window$XingyueHostSy16 = window.XingyueHostSync) === null || _window$XingyueHostSy16 === void 0 || (_window$XingyueHostSy17 = _window$XingyueHostSy16.flushQueue) === null || _window$XingyueHostSy17 === void 0 ? void 0 : _window$XingyueHostSy17.call(_window$XingyueHostSy16);
-              case 74:
-                _context43.t4 = Number;
-                _context43.next = 77;
-                return (_window$XingyueHostSy18 = window.XingyueHostSync) === null || _window$XingyueHostSy18 === void 0 || (_window$XingyueHostSy19 = _window$XingyueHostSy18.getPendingCount) === null || _window$XingyueHostSy19 === void 0 ? void 0 : _window$XingyueHostSy19.call(_window$XingyueHostSy18);
-              case 77:
-                _context43.t5 = _context43.sent;
-                if (_context43.t5) {
-                  _context43.next = 80;
-                  break;
-                }
-                _context43.t5 = 0;
-              case 80:
-                _context43.t6 = _context43.t5;
-                remaining = (0, _context43.t4)(_context43.t6);
-                if (!(remaining > 0)) {
-                  _context43.next = 84;
-                  break;
-                }
-                throw new Error("\u624B\u673A\u4ECD\u6709 ".concat(remaining, " \u9879\u5185\u5BB9\u6CA1\u6709\u63A5\u56DE\u4E3B\u673A"));
-              case 84:
-                retainedArchived = (hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active' ? sessions.filter(function (session) {
-                  return (session === null || session === void 0 ? void 0 : session.archived) === true;
-                }) : []; // 主机窗口补全手机没有的窗口；同编号时手机较新尾段保持优先。
-                sessions = upsertSessionList([].concat(_toConsumableArray(retainedArchived), _toConsumableArray(hostSessions), _toConsumableArray(sessions.filter(function (session) {
-                  return (session === null || session === void 0 ? void 0 : session.archived) !== true;
-                }))));
-                _context43.next = 88;
-                return idbPutAllSessions(sessions);
-              case 88:
-                showToast("\u2713 \u5DF2\u627E\u56DE\u5E76\u8865\u4F20 ".concat(localExtensions.length, " \u4E2A\u672A\u5165\u961F\u7684\u624B\u673A\u7A97\u53E3"));
-              case 89:
-                _context43.next = 99;
+                showToast("\u26A0\uFE0F \u6709 ".concat(recoverableStreamSessions.length, " \u4E2A\u6D41\u5F0F\u8349\u7A3F\u5DF2\u8F6C\u4E3A\u53EF\u6062\u590D\u5206\u53C9\uFF1B\u672C\u673A\u5185\u5BB9\u6682\u4E0D\u88AB\u65E7\u4E3B\u673A\u8986\u76D6"));
+              }
+              sessions.forEach(rememberSessionMetadata);
+              console.log('[星月舱] 从 IndexedDB 读取会话:', sessions.length, '条');
+              if (!desktopBridgeAvailable && sessions.length > 0) {
+                cachedSessions = upsertSessionList(sessions);
+                setHistorySessions(cachedSessions);
+                console.log('[星月舱] 手机先显示本机缓存中的活跃窗口，主机核对完成前保持只读');
+              }
+              hostSnapshotOrder.current.localReady = true;
+              pendingSyncCount = 0;
+              _context2.prev = 13;
+              _context2.t0 = Number;
+              _context2.next = 17;
+              return (_window$XingyueHostSy = window.XingyueHostSync) === null || _window$XingyueHostSy === void 0 || (_window$XingyueHostSy2 = _window$XingyueHostSy.getPendingCount) === null || _window$XingyueHostSy2 === void 0 ? void 0 : _window$XingyueHostSy2.call(_window$XingyueHostSy);
+            case 17:
+              _context2.t1 = _context2.sent;
+              if (_context2.t1) {
+                _context2.next = 20;
                 break;
-              case 91:
-                _context43.next = 93;
-                return (_window$XingyueHostSy20 = window.XingyueHostSync) === null || _window$XingyueHostSy20 === void 0 ? void 0 : _window$XingyueHostSy20.adoptHostData(hostData);
-              case 93:
-                _retainedArchived = (hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active' ? sessions.filter(function (session) {
-                  return (session === null || session === void 0 ? void 0 : session.archived) === true;
-                }) : [];
-                sessions = upsertSessionList([].concat(_toConsumableArray(_retainedArchived), _toConsumableArray(hostSessions)));
-                _context43.next = 97;
-                return idbPutAllSessions(sessions);
-              case 97:
-                restoreSessionGuardRef.current = createRestoreGuard(sessions);
-                console.log('[星月舱] 已以主机版本刷新电脑会话:', sessions.length, '条');
-              case 99:
-                _context43.next = 102;
+              }
+              _context2.t1 = 0;
+            case 20:
+              _context2.t2 = _context2.t1;
+              pendingSyncCount = (0, _context2.t0)(_context2.t2);
+              if (!(pendingSyncCount === 0 && isCurrentHostRead(startupEpoch) && !hostSnapshotOrder.current.claiming)) {
+                _context2.next = 26;
                 break;
-              case 101:
-                if (desktopBridgeAvailable && sessions.length > 0) {
-                  startupSyncable = sessions.filter(function (session) {
-                    return !guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
-                  });
-                  startupSyncable.forEach(function (session) {
-                    var _window$XingyueHostSy21;
-                    return (_window$XingyueHostSy21 = window.XingyueHostSync) === null || _window$XingyueHostSy21 === void 0 ? void 0 : _window$XingyueHostSy21.syncSession(session);
-                  });
-                  if (startupSyncable.length !== sessions.length) {
-                    console.warn('[星月舱] 启动回退同步跳过受保护的流式会话', sessions.filter(function (session) {
-                      return guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
-                    }).map(function (session) {
-                      return session.id;
-                    }));
+              }
+              _context2.next = 25;
+              return (_window$XingyueAgentC = window.XingyueAgentClient) === null || _window$XingyueAgentC === void 0 || (_window$XingyueAgentC = _window$XingyueAgentC.createDeviceClient()) === null || _window$XingyueAgentC === void 0 ? void 0 : _window$XingyueAgentC.readHostData();
+            case 25:
+              hostData = _context2.sent;
+            case 26:
+              _context2.next = 31;
+              break;
+            case 28:
+              _context2.prev = 28;
+              _context2.t3 = _context2["catch"](13);
+              readError = _context2.t3;
+            case 31:
+              _context2.next = 33;
+              return queueHostSnapshotCommit(/*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee() {
+                var _sync$getPendingCount, _sync$getConflicts, _sync$getStatus, sync, newPending, newConflict, _hostData, _hostData2, _hostData3, rawHostSessions, localById, hostById, localExtensions, localDivergences, _iterator, _step, localSession, relation, hostSessions, _window$XingyueHostSy3, _window$XingyueHostSy4, _window$XingyueHostSy5, _window$XingyueHostSy6, _window$XingyueHostSy7, _window$XingyueHostSy8, _window$XingyueHostSy11, _window$XingyueHostSy12, _window$XingyueHostSy13, _window$XingyueHostSy14, _hostData4, remaining, retainedArchived, _window$XingyueHostSy15, _hostData5, _retainedArchived, startupSyncable, lastKnownCount, currentCount, suspiciousLoss;
+                return _regeneratorRuntime().wrap(function _callee$(_context) {
+                  while (1) switch (_context.prev = _context.next) {
+                    case 0:
+                      if (isCurrentHostRead(startupEpoch)) {
+                        _context.next = 2;
+                        break;
+                      }
+                      return _context.abrupt("return");
+                    case 2:
+                      _context.prev = 2;
+                      if (!readError) {
+                        _context.next = 5;
+                        break;
+                      }
+                      throw readError;
+                    case 5:
+                      sync = window.XingyueHostSync;
+                      _context.next = 8;
+                      return sync === null || sync === void 0 || (_sync$getPendingCount = sync.getPendingCount) === null || _sync$getPendingCount === void 0 ? void 0 : _sync$getPendingCount.call(sync);
+                    case 8:
+                      _context.t0 = _context.sent;
+                      if (_context.t0) {
+                        _context.next = 11;
+                        break;
+                      }
+                      _context.t0 = 0;
+                    case 11:
+                      newPending = _context.t0;
+                      newConflict = (sync === null || sync === void 0 || (_sync$getConflicts = sync.getConflicts) === null || _sync$getConflicts === void 0 ? void 0 : _sync$getConflicts.call(sync).length) || (sync === null || sync === void 0 || (_sync$getStatus = sync.getStatus) === null || _sync$getStatus === void 0 || (_sync$getStatus = _sync$getStatus.call(sync)) === null || _sync$getStatus === void 0 ? void 0 : _sync$getStatus.conflictCount) || 0;
+                      if (!(pendingSyncCount === 0 && newPending === 0 && !newConflict)) {
+                        _context.next = 92;
+                        break;
+                      }
+                      applyHostCollectionsBaseline(hostData);
+                      if ((_hostData = hostData) !== null && _hostData !== void 0 && _hostData.memoryGovernance) {
+                        setMemoryGovernance(hostData.memoryGovernance);
+                        localStorage.setItem('xingyue_memory_governance_summary', JSON.stringify(hostData.memoryGovernance));
+                      }
+                      rawHostSessions = Array.isArray((_hostData2 = hostData) === null || _hostData2 === void 0 ? void 0 : _hostData2.sessions) ? hostData.sessions : [];
+                      rawHostSessions.forEach(rememberSessionMetadata);
+                      localById = new Map(sessions.map(function (session) {
+                        return [String(session.id), session];
+                      }));
+                      hostById = new Map(rawHostSessions.map(function (session) {
+                        return [String(session.id), session];
+                      }));
+                      localExtensions = [];
+                      localDivergences = []; // 持久化标记覆盖浏览器崩溃/刷新后的内存丢失：未完成流式会话
+                      // 不能被启动 reconcile 当作普通本地尾段自动接回主机。
+                      localDivergences.push.apply(localDivergences, _toConsumableArray(sessions.filter(function (session) {
+                        return guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
+                      })));
+                      if (desktopBridgeAvailable) {
+                        _context.next = 43;
+                        break;
+                      }
+                      _iterator = _createForOfIteratorHelper(sessions.filter(function (session) {
+                        return (session === null || session === void 0 ? void 0 : session.archived) !== true;
+                      }));
+                      _context.prev = 25;
+                      _iterator.s();
+                    case 27:
+                      if ((_step = _iterator.n()).done) {
+                        _context.next = 35;
+                        break;
+                      }
+                      localSession = _step.value;
+                      if (!guardedStreamGuardIds.has(String(localSession.id))) {
+                        _context.next = 31;
+                        break;
+                      }
+                      return _context.abrupt("continue", 33);
+                    case 31:
+                      relation = compareSessionSequence(hostById.get(String(localSession.id)), localSession);
+                      if (relation === 'local-only' || relation === 'local-extension') localExtensions.push(localSession);else if (relation === 'diverged') localDivergences.push(localSession);
+                    case 33:
+                      _context.next = 27;
+                      break;
+                    case 35:
+                      _context.next = 40;
+                      break;
+                    case 37:
+                      _context.prev = 37;
+                      _context.t1 = _context["catch"](25);
+                      _iterator.e(_context.t1);
+                    case 40:
+                      _context.prev = 40;
+                      _iterator.f();
+                      return _context.finish(40);
+                    case 43:
+                      hostSessions = rawHostSessions.map(function (session) {
+                        var _ref3 = session || {},
+                          hostRevision = _ref3.hostRevision,
+                          hostSavedAt = _ref3.hostSavedAt,
+                          syncSource = _ref3.syncSource,
+                          localSession = _objectWithoutProperties(_ref3, _excluded);
+                        var preserved = preserveLocalImagesInHostSession(localSession, localById.get(String(localSession.id)));
+                        return preserveSessionMetadata(a4SessionCreation.stampSessionCreation(preserved, localSession), localById.get(String(localSession.id)));
+                      });
+                      if (!Array.isArray((_hostData3 = hostData) === null || _hostData3 === void 0 ? void 0 : _hostData3.sessions)) {
+                        _context.next = 91;
+                        break;
+                      }
+                      if (!(localDivergences.length > 0)) {
+                        _context.next = 50;
+                        break;
+                      }
+                      console.warn('[星月舱] 检测到未入队的手机分叉，保留手机本地内容并拒绝主机覆盖', localDivergences.map(function (session) {
+                        return session.id;
+                      }));
+                      showToast("\u26A0\uFE0F \u624B\u673A\u6709 ".concat(localDivergences.length, " \u4E2A\u672A\u540C\u6B65\u5206\u53C9\uFF0C\u5DF2\u963B\u6B62\u65E7\u4E3B\u673A\u8986\u76D6\uFF1B\u8BF7\u7ACB\u5373\u5BFC\u51FA\u6570\u636E"));
+                      _context.next = 89;
+                      break;
+                    case 50:
+                      if (!(localExtensions.length > 0)) {
+                        _context.next = 81;
+                        break;
+                      }
+                      _context.next = 53;
+                      return (_window$XingyueHostSy3 = window.XingyueHostSync) === null || _window$XingyueHostSy3 === void 0 || (_window$XingyueHostSy4 = _window$XingyueHostSy3.refreshStatus) === null || _window$XingyueHostSy4 === void 0 ? void 0 : _window$XingyueHostSy4.call(_window$XingyueHostSy3);
+                    case 53:
+                      if ((_window$XingyueHostSy5 = window.XingyueHostSync) !== null && _window$XingyueHostSy5 !== void 0 && (_window$XingyueHostSy6 = _window$XingyueHostSy5.isLocalWriter) !== null && _window$XingyueHostSy6 !== void 0 && _window$XingyueHostSy6.call(_window$XingyueHostSy5)) {
+                        _context.next = 58;
+                        break;
+                      }
+                      console.warn('[星月舱] 手机存在未同步尾段，但当前不是写入设备；保留本地内容等待明确交接');
+                      showToast("\u26A0\uFE0F \u624B\u673A\u4FDD\u7559\u4E86 ".concat(localExtensions.length, " \u4E2A\u8F83\u65B0\u7A97\u53E3\uFF0C\u8BF7\u5148\u5B8C\u6210\u8BBE\u5907\u4EA4\u63A5"));
+                      _context.next = 79;
+                      break;
+                    case 58:
+                      _context.next = 60;
+                      return (_window$XingyueHostSy7 = window.XingyueHostSync) === null || _window$XingyueHostSy7 === void 0 || (_window$XingyueHostSy8 = _window$XingyueHostSy7.adoptHostBaseline) === null || _window$XingyueHostSy8 === void 0 ? void 0 : _window$XingyueHostSy8.call(_window$XingyueHostSy7, hostData);
+                    case 60:
+                      _context.next = 62;
+                      return Promise.all(localExtensions.map(function (session) {
+                        var _window$XingyueHostSy9, _window$XingyueHostSy10;
+                        return (_window$XingyueHostSy9 = window.XingyueHostSync) === null || _window$XingyueHostSy9 === void 0 || (_window$XingyueHostSy10 = _window$XingyueHostSy9.syncSession) === null || _window$XingyueHostSy10 === void 0 ? void 0 : _window$XingyueHostSy10.call(_window$XingyueHostSy9, session, {
+                          immediate: true
+                        });
+                      }));
+                    case 62:
+                      _context.next = 64;
+                      return (_window$XingyueHostSy11 = window.XingyueHostSync) === null || _window$XingyueHostSy11 === void 0 || (_window$XingyueHostSy12 = _window$XingyueHostSy11.flushQueue) === null || _window$XingyueHostSy12 === void 0 ? void 0 : _window$XingyueHostSy12.call(_window$XingyueHostSy11);
+                    case 64:
+                      _context.t2 = Number;
+                      _context.next = 67;
+                      return (_window$XingyueHostSy13 = window.XingyueHostSync) === null || _window$XingyueHostSy13 === void 0 || (_window$XingyueHostSy14 = _window$XingyueHostSy13.getPendingCount) === null || _window$XingyueHostSy14 === void 0 ? void 0 : _window$XingyueHostSy14.call(_window$XingyueHostSy13);
+                    case 67:
+                      _context.t3 = _context.sent;
+                      if (_context.t3) {
+                        _context.next = 70;
+                        break;
+                      }
+                      _context.t3 = 0;
+                    case 70:
+                      _context.t4 = _context.t3;
+                      remaining = (0, _context.t2)(_context.t4);
+                      if (!(remaining > 0)) {
+                        _context.next = 74;
+                        break;
+                      }
+                      throw new Error("\u624B\u673A\u4ECD\u6709 ".concat(remaining, " \u9879\u5185\u5BB9\u6CA1\u6709\u63A5\u56DE\u4E3B\u673A"));
+                    case 74:
+                      retainedArchived = ((_hostData4 = hostData) === null || _hostData4 === void 0 ? void 0 : _hostData4.sessionScope) === 'active' ? sessions.filter(function (session) {
+                        return (session === null || session === void 0 ? void 0 : session.archived) === true;
+                      }) : []; // 主机窗口补全手机没有的窗口；同编号时手机较新尾段保持优先。
+                      sessions = upsertSessionList([].concat(_toConsumableArray(retainedArchived), _toConsumableArray(hostSessions), _toConsumableArray(sessions.filter(function (session) {
+                        return (session === null || session === void 0 ? void 0 : session.archived) !== true;
+                      }))));
+                      _context.next = 78;
+                      return idbPutAllSessions(sessions);
+                    case 78:
+                      showToast("\u2713 \u5DF2\u627E\u56DE\u5E76\u8865\u4F20 ".concat(localExtensions.length, " \u4E2A\u672A\u5165\u961F\u7684\u624B\u673A\u7A97\u53E3"));
+                    case 79:
+                      _context.next = 89;
+                      break;
+                    case 81:
+                      _context.next = 83;
+                      return (_window$XingyueHostSy15 = window.XingyueHostSync) === null || _window$XingyueHostSy15 === void 0 ? void 0 : _window$XingyueHostSy15.adoptHostData(hostData);
+                    case 83:
+                      _retainedArchived = ((_hostData5 = hostData) === null || _hostData5 === void 0 ? void 0 : _hostData5.sessionScope) === 'active' ? sessions.filter(function (session) {
+                        return (session === null || session === void 0 ? void 0 : session.archived) === true;
+                      }) : [];
+                      sessions = upsertSessionList([].concat(_toConsumableArray(_retainedArchived), _toConsumableArray(hostSessions)));
+                      _context.next = 87;
+                      return idbPutAllSessions(sessions);
+                    case 87:
+                      restoreSessionGuardRef.current = createRestoreGuard(sessions);
+                      console.log('[星月舱] 已以主机版本刷新电脑会话:', sessions.length, '条');
+                    case 89:
+                      _context.next = 92;
+                      break;
+                    case 91:
+                      if (desktopBridgeAvailable && sessions.length > 0) {
+                        startupSyncable = sessions.filter(function (session) {
+                          return !guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
+                        });
+                        startupSyncable.forEach(function (session) {
+                          var _window$XingyueHostSy16;
+                          return (_window$XingyueHostSy16 = window.XingyueHostSync) === null || _window$XingyueHostSy16 === void 0 ? void 0 : _window$XingyueHostSy16.syncSession(session);
+                        });
+                        if (startupSyncable.length !== sessions.length) {
+                          console.warn('[星月舱] 启动回退同步跳过受保护的流式会话', sessions.filter(function (session) {
+                            return guardedStreamGuardIds.has(String((session === null || session === void 0 ? void 0 : session.id) || ''));
+                          }).map(function (session) {
+                            return session.id;
+                          }));
+                        }
+                      }
+                    case 92:
+                      _context.next = 97;
+                      break;
+                    case 94:
+                      _context.prev = 94;
+                      _context.t5 = _context["catch"](2);
+                      console.warn('[星月舱] 启动时读取主机基线失败，保留当前设备缓存', _context.t5);
+                    case 97:
+                      // ★ 会话数回退保护：如果这次读到的比上次记录的少超过 2 条，
+                      // 说明 IndexedDB 可能在写入中被打断、读到了残缺数据，
+                      // 此时不直接覆盖，先警告柒柒，避免新操作把残缺状态固化下来
+                      lastKnownCount = parseInt(localStorage.getItem('xingyue_last_active_session_count') || '0');
+                      currentCount = (sessions || []).filter(function (session) {
+                        return (session === null || session === void 0 ? void 0 : session.archived) !== true;
+                      }).length;
+                      suspiciousLoss = lastKnownCount > 0 && currentCount < lastKnownCount - 2;
+                      if (suspiciousLoss) {
+                        console.warn("[\u661F\u6708\u8231] \u26A0\uFE0F \u68C0\u6D4B\u5230\u4F1A\u8BDD\u6570\u5F02\u5E38\uFF1A\u4E0A\u6B21 ".concat(lastKnownCount, " \u6761\uFF0C\u672C\u6B21\u53EA\u8BFB\u5230 ").concat(currentCount, " \u6761"));
+                        // 仍然显示读到的数据（不能空着），但弹个提示让柒柒知道
+                        setTimeout(function () {
+                          if (isCurrentHostRead(startupEpoch) && typeof showToast === 'function') {
+                            showToast("\u26A0\uFE0F \u65E5\u5E38\u7A97\u53E3\u6BD4\u4E0A\u6B21\u5C11\u4E86 ".concat(lastKnownCount - currentCount, " \u6761\uFF0C\u5148\u522B\u65B0\u589E\u5BF9\u8BDD\uFF0C\u5EFA\u8BAE\u6E05\u7F13\u5B58\u91CD\u5F00\u8BD5\u8BD5"));
+                          }
+                        }, 1000);
+                      }
+                      if (sessions && sessions.length > 0) {
+                        setHistorySessions(upsertSessionList(sessions));
+                      }
+                      // 更新快照（只在没异常时更新，异常时保留旧值，下次重开还能看到警告）
+                      if (!suspiciousLoss) {
+                        localStorage.setItem('xingyue_last_active_session_count', String(currentCount));
+                      }
+                      // ★ 关键修复：必须等 IndexedDB 读完才标记初始化完成
+                      // 否则 React state 还是空数组时，保存 useEffect 可能已经触发，
+                      // 会用空历史覆盖 setHistorySessions,导致侧边栏丢窗口
+                      finishLocalStorageInit();
+                      console.log('[星月舱] 初始化完成，允许保存');
+                    case 105:
+                    case "end":
+                      return _context.stop();
                   }
-                }
-              case 102:
-                _context43.next = 107;
-                break;
-              case 104:
-                _context43.prev = 104;
-                _context43.t7 = _context43["catch"](11);
-                console.warn('[星月舱] 启动时读取主机基线失败，保留当前设备缓存', _context43.t7);
-              case 107:
-                // ★ 会话数回退保护：如果这次读到的比上次记录的少超过 2 条，
-                // 说明 IndexedDB 可能在写入中被打断、读到了残缺数据，
-                // 此时不直接覆盖，先警告柒柒，避免新操作把残缺状态固化下来
-                lastKnownCount = parseInt(localStorage.getItem('xingyue_last_active_session_count') || '0');
-                currentCount = (sessions || []).filter(function (session) {
-                  return (session === null || session === void 0 ? void 0 : session.archived) !== true;
-                }).length;
-                suspiciousLoss = lastKnownCount > 0 && currentCount < lastKnownCount - 2;
-                if (suspiciousLoss) {
-                  console.warn("[\u661F\u6708\u8231] \u26A0\uFE0F \u68C0\u6D4B\u5230\u4F1A\u8BDD\u6570\u5F02\u5E38\uFF1A\u4E0A\u6B21 ".concat(lastKnownCount, " \u6761\uFF0C\u672C\u6B21\u53EA\u8BFB\u5230 ").concat(currentCount, " \u6761"));
-                  // 仍然显示读到的数据（不能空着），但弹个提示让柒柒知道
-                  setTimeout(function () {
-                    if (typeof showToast === 'function') {
-                      showToast("\u26A0\uFE0F \u65E5\u5E38\u7A97\u53E3\u6BD4\u4E0A\u6B21\u5C11\u4E86 ".concat(lastKnownCount - currentCount, " \u6761\uFF0C\u5148\u522B\u65B0\u589E\u5BF9\u8BDD\uFF0C\u5EFA\u8BAE\u6E05\u7F13\u5B58\u91CD\u5F00\u8BD5\u8BD5"));
-                    }
-                  }, 1000);
-                }
-                if (sessions && sessions.length > 0) {
-                  setHistorySessions(upsertSessionList(sessions));
-                }
-                // 更新快照（只在没异常时更新，异常时保留旧值，下次重开还能看到警告）
-                if (!suspiciousLoss) {
-                  localStorage.setItem('xingyue_last_active_session_count', String(currentCount));
-                }
-                // ★ 关键修复：必须等 IndexedDB 读完才标记初始化完成
-                // 否则 React state 还是空数组时，保存 useEffect 可能已经触发，
-                // 会用空历史覆盖 setHistorySessions,导致侧边栏丢窗口
-                isInitializedRef.current = true;
-                setStorageInitialized(true);
-                console.log('[星月舱] 初始化完成，允许保存');
-              case 116:
-              case "end":
-                return _context43.stop();
-            }
-          }, _callee43, null, [[11, 104], [35, 47, 50, 53]]);
-        }));
-        return function (_x43) {
-          return _ref64.apply(this, arguments);
-        };
-      }())["catch"](function (e) {
-        console.error('[星月舱] 读取聊天记录失败', e);
-        // 读取失败也要设为 true，否则永远不能保存
-        isInitializedRef.current = true;
-        setStorageInitialized(true);
-      });
+                }, _callee, null, [[2, 94], [25, 37, 40, 43]]);
+              })));
+            case 33:
+            case "end":
+              return _context2.stop();
+          }
+        }, _callee2, null, [[13, 28]]);
+      }));
+      return function (_x) {
+        return _ref.apply(this, arguments);
+      };
+    }())["catch"](function (e) {
+      if (!isCurrentHostRead(startupEpoch)) return;
+      console.error('[星月舱] 读取聊天记录失败', e);
+      // 主机 GET 失败可以用本机缓存，但本机数据库尚未就绪时不宣告可写。
+      if (hostSnapshotOrder.current.localReady || desktopBridgeAvailable) finishLocalStorageInit();
     });
     var storedHealth = localStorage.getItem('gemini_health_records');
     if (storedHealth) setHealthRecords(readStoredHealthRecords(storedHealth));
@@ -8005,61 +7977,74 @@ const a4RollbackRef = useRef(null);
     interactionBusyRef.current = isLoading || editingMessageIndex !== null;
   }, [isLoading, editingMessageIndex]);
   var applyHostChatData = /*#__PURE__*/function () {
-    var _ref66 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee44(hostData) {
-      var _window$XingyueHostSy22, _window$XingyueHostSy23;
-      var cachedSessions, localById, hostSessions, retainedArchived, mergedSessions, selectedId, selectedSession;
-      return _regeneratorRuntime().wrap(function _callee44$(_context44) {
-        while (1) switch (_context44.prev = _context44.next) {
+    var _ref = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee(hostData) {
+      var _window$XingyueHostSy, _window$XingyueHostSy2, _composer$attachments, _pendingVideoRef$curr, _pendingTextAttachmen;
+      var adoptBaseline,
+        cachedSessions,
+        localById,
+        hostSessions,
+        retainedArchived,
+        mergedSessions,
+        selectedId,
+        composer,
+        keepNewDraft,
+        selectedSession,
+        _args = arguments;
+      return _regeneratorRuntime().wrap(function _callee$(_context) {
+        while (1) switch (_context.prev = _context.next) {
           case 0:
+            adoptBaseline = _args.length > 1 && _args[1] !== undefined ? _args[1] : true;
+            if (Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions)) {
+              _context.next = 3;
+              break;
+            }
+            throw new Error('主机没有返回可核对的聊天窗口集合');
+          case 3:
+            if (!((hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active')) {
+              _context.next = 9;
+              break;
+            }
+            _context.next = 6;
+            return idbGetAllSessions();
+          case 6:
+            _context.t0 = _context.sent;
+            _context.next = 10;
+            break;
+          case 9:
+            _context.t0 = [];
+          case 10:
+            cachedSessions = _context.t0;
+            localById = new Map(cachedSessions.map(function (session) {
+              return [String(session.id), session];
+            }));
+            hostSessions = upsertSessionList((Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions) ? hostData.sessions : []).map(function (session) {
+              var _ref2 = session || {},
+                hostRevision = _ref2.hostRevision,
+                hostSavedAt = _ref2.hostSavedAt,
+                syncSource = _ref2.syncSource,
+                localSession = _objectWithoutProperties(_ref2, _excluded);
+              return preserveLocalImagesInHostSession(localSession, localById.get(String(localSession.id)));
+            }));
+            retainedArchived = cachedSessions.filter(function (session) {
+              return (session === null || session === void 0 ? void 0 : session.archived) === true;
+            });
+            mergedSessions = (hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active' ? upsertSessionList([].concat(_toConsumableArray(retainedArchived), _toConsumableArray(hostSessions))) : hostSessions;
+            _context.next = 17;
+            return idbPutAllSessions(mergedSessions);
+          case 17:
             applyHostCollectionsBaseline(hostData);
             if (Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.windowLogs)) setConfirmedWindowLogs(hostData.windowLogs);
             if (hostData !== null && hostData !== void 0 && hostData.memoryGovernance) {
               setMemoryGovernance(hostData.memoryGovernance);
               localStorage.setItem('xingyue_memory_governance_summary', JSON.stringify(hostData.memoryGovernance));
             }
-            if (!((hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active')) {
-              _context44.next = 9;
+            if (!adoptBaseline) {
+              _context.next = 23;
               break;
             }
-            _context44.next = 6;
-            return idbGetAllSessions()["catch"](function () {
-              return [];
-            });
-          case 6:
-            _context44.t0 = _context44.sent;
-            _context44.next = 10;
-            break;
-          case 9:
-            _context44.t0 = [];
-          case 10:
-            cachedSessions = _context44.t0;
-            localById = new Map(cachedSessions.map(function (session) {
-              return [String(session.id), session];
-            }));
-            hostSessions = upsertSessionList((Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions) ? hostData.sessions : []).map(function (session) {
-              var _ref67 = session || {},
-                hostRevision = _ref67.hostRevision,
-                hostSavedAt = _ref67.hostSavedAt,
-                syncSource = _ref67.syncSource,
-                localSession = _objectWithoutProperties(_ref67, _excluded3);
-              return preserveLocalImagesInHostSession(localSession, localById.get(String(localSession.id)));
-            }));
-            if (Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions)) {
-              _context44.next = 15;
-              break;
-            }
-            throw new Error('主机没有返回可核对的聊天窗口集合');
-          case 15:
-            _context44.next = 17;
-            return (_window$XingyueHostSy22 = window.XingyueHostSync) === null || _window$XingyueHostSy22 === void 0 || (_window$XingyueHostSy23 = _window$XingyueHostSy22.adoptHostBaseline) === null || _window$XingyueHostSy23 === void 0 ? void 0 : _window$XingyueHostSy23.call(_window$XingyueHostSy22, hostData);
-          case 17:
-            retainedArchived = cachedSessions.filter(function (session) {
-              return (session === null || session === void 0 ? void 0 : session.archived) === true;
-            });
-            mergedSessions = (hostData === null || hostData === void 0 ? void 0 : hostData.sessionScope) === 'active' ? upsertSessionList([].concat(_toConsumableArray(retainedArchived), _toConsumableArray(hostSessions))) : hostSessions;
-            _context44.next = 21;
-            return idbPutAllSessions(mergedSessions);
-          case 21:
+            _context.next = 23;
+            return (_window$XingyueHostSy = window.XingyueHostSync) === null || _window$XingyueHostSy === void 0 || (_window$XingyueHostSy2 = _window$XingyueHostSy.adoptHostBaseline) === null || _window$XingyueHostSy2 === void 0 ? void 0 : _window$XingyueHostSy2.call(_window$XingyueHostSy, hostData);
+          case 23:
             restoreSessionGuardRef.current = createRestoreGuard(mergedSessions);
             authoritativeTitles.clear();
             mergedSessions.forEach(function (session) {
@@ -8067,12 +8052,15 @@ const a4RollbackRef = useRef(null);
             });
             historySessionsRef.current = mergedSessions;
             setHistorySessions(mergedSessions);
-            selectedId = String(currentSessionIdRef.current || '');
+            selectedId = String(currentSessionIdRef.current || ''); // A typed new conversation is already a draft belonging to the empty window.
+            // Do not send it to a different conversation or silently hide it on handoff.
+            composer = a5ComposerSnapshotRef.current;
+            keepNewDraft = !selectedId && Boolean((composer === null || composer === void 0 ? void 0 : composer.input) || (composer === null || composer === void 0 || (_composer$attachments = composer.attachments) === null || _composer$attachments === void 0 ? void 0 : _composer$attachments.length) || ((_pendingVideoRef$curr = pendingVideoRef.current) === null || _pendingVideoRef$curr === void 0 ? void 0 : _pendingVideoRef$curr.file) || ((_pendingTextAttachmen = pendingTextAttachmentRef.current) === null || _pendingTextAttachmen === void 0 ? void 0 : _pendingTextAttachmen.file));
             selectedSession = mergedSessions.find(function (session) {
               return String(session.id) === selectedId && session.archived !== true;
-            }) || mergedSessions.find(function (session) {
+            }) || (!keepNewDraft ? mergedSessions.find(function (session) {
               return session.archived !== true;
-            }) || null;
+            }) : null) || null;
             if (String((selectedSession === null || selectedSession === void 0 ? void 0 : selectedSession.id) || '') !== selectedId) {
               currentSessionIdRef.current = (selectedSession === null || selectedSession === void 0 ? void 0 : selectedSession.id) || null;
               setCurrentSessionId((selectedSession === null || selectedSession === void 0 ? void 0 : selectedSession.id) || null);
@@ -8083,120 +8071,346 @@ const a4RollbackRef = useRef(null);
             localStorage.setItem('xingyue_last_active_session_count', String(mergedSessions.filter(function (session) {
               return (session === null || session === void 0 ? void 0 : session.archived) !== true;
             }).length));
-            return _context44.abrupt("return", hostSessions.length);
-          case 34:
+            return _context.abrupt("return", hostSessions.length);
+          case 38:
           case "end":
-            return _context44.stop();
+            return _context.stop();
         }
-      }, _callee44);
+      }, _callee);
     }));
-    return function applyHostChatData(_x44) {
-      return _ref66.apply(this, arguments);
+    return function applyHostChatData(_x) {
+      return _ref.apply(this, arguments);
     };
   }();
   var pullLatestHostSessions = /*#__PURE__*/function () {
-    var _ref68 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee45() {
-      var _window$XingyueHostSy24, _window$XingyueHostSy25;
-      var _window$XingyueAgentC15, _window$XingyueHostSy26, _window$XingyueHostSy27, hostData;
-      return _regeneratorRuntime().wrap(function _callee45$(_context45) {
-        while (1) switch (_context45.prev = _context45.next) {
+    var _ref3 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee3() {
+      var order, epoch, pull, _window$XingyueHostSy3, _window$XingyueHostSy4, _window$XingyueAgentC, hostData;
+      return _regeneratorRuntime().wrap(function _callee3$(_context3) {
+        while (1) switch (_context3.prev = _context3.next) {
           case 0:
-            _context45.t0 = hostPullBusyRef.current || interactionBusyRef.current || hasAnyProtectedStreamGuard();
-            if (_context45.t0) {
-              _context45.next = 5;
+            order = hostSnapshotOrder.current;
+            if (!(hostPullBusyRef.current || hostHandoffBlocksWriting() || interactionBusyRef.current || hasAnyProtectedStreamGuard())) {
+              _context3.next = 3;
               break;
             }
-            _context45.next = 4;
-            return (_window$XingyueHostSy24 = window.XingyueHostSync) === null || _window$XingyueHostSy24 === void 0 || (_window$XingyueHostSy25 = _window$XingyueHostSy24.hasLocalChanges) === null || _window$XingyueHostSy25 === void 0 ? void 0 : _window$XingyueHostSy25.call(_window$XingyueHostSy24);
-          case 4:
-            _context45.t0 = _context45.sent;
-          case 5:
-            if (!_context45.t0) {
-              _context45.next = 7;
+            return _context3.abrupt("return", false);
+          case 3:
+            epoch = order.epoch;
+            pull = {};
+            hostPullBusyRef.current = pull;
+            _context3.prev = 6;
+            _context3.next = 9;
+            return (_window$XingyueHostSy3 = window.XingyueHostSync) === null || _window$XingyueHostSy3 === void 0 || (_window$XingyueHostSy4 = _window$XingyueHostSy3.hasLocalChanges) === null || _window$XingyueHostSy4 === void 0 ? void 0 : _window$XingyueHostSy4.call(_window$XingyueHostSy3);
+          case 9:
+            _context3.t1 = _context3.sent;
+            if (_context3.t1) {
+              _context3.next = 12;
               break;
             }
-            return _context45.abrupt("return", false);
-          case 7:
-            hostPullBusyRef.current = true;
-            _context45.prev = 8;
-            _context45.next = 11;
-            return (_window$XingyueAgentC15 = window.XingyueAgentClient) === null || _window$XingyueAgentC15 === void 0 || (_window$XingyueAgentC15 = _window$XingyueAgentC15.createDeviceClient()) === null || _window$XingyueAgentC15 === void 0 ? void 0 : _window$XingyueAgentC15.readHostData();
-          case 11:
-            hostData = _context45.sent;
-            _context45.next = 14;
-            return applyHostChatData(hostData);
-          case 14:
-            showToast((_window$XingyueHostSy26 = window.XingyueHostSync) !== null && _window$XingyueHostSy26 !== void 0 && (_window$XingyueHostSy27 = _window$XingyueHostSy26.isLocalWriter) !== null && _window$XingyueHostSy27 !== void 0 && _window$XingyueHostSy27.call(_window$XingyueHostSy26) ? '✓ 已读取主机最新消息 · 当前设备可继续' : '✓ 已读取主机最新消息 · 当前仍为只读');
-            return _context45.abrupt("return", true);
-          case 18:
-            _context45.prev = 18;
-            _context45.t1 = _context45["catch"](8);
-            console.warn('[星月舱] 打开窗口时读取主机最新版失败，保留本设备缓存', _context45.t1);
-            return _context45.abrupt("return", false);
+            _context3.t1 = !isCurrentHostRead(epoch);
+          case 12:
+            _context3.t0 = _context3.t1;
+            if (_context3.t0) {
+              _context3.next = 15;
+              break;
+            }
+            _context3.t0 = order.claiming;
+          case 15:
+            if (!_context3.t0) {
+              _context3.next = 17;
+              break;
+            }
+            return _context3.abrupt("return", false);
+          case 17:
+            _context3.next = 19;
+            return (_window$XingyueAgentC = window.XingyueAgentClient) === null || _window$XingyueAgentC === void 0 || (_window$XingyueAgentC = _window$XingyueAgentC.createDeviceClient()) === null || _window$XingyueAgentC === void 0 ? void 0 : _window$XingyueAgentC.readHostData();
+          case 19:
+            hostData = _context3.sent;
+            _context3.next = 22;
+            return queueHostSnapshotCommit(/*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee2() {
+              var _window$XingyueHostSy5, _window$XingyueHostSy6, _window$XingyueHostSy7, _window$XingyueHostSy8;
+              return _regeneratorRuntime().wrap(function _callee2$(_context2) {
+                while (1) switch (_context2.prev = _context2.next) {
+                  case 0:
+                    _context2.t0 = !isCurrentHostRead(epoch) || interactionBusyRef.current || hasAnyProtectedStreamGuard();
+                    if (_context2.t0) {
+                      _context2.next = 5;
+                      break;
+                    }
+                    _context2.next = 4;
+                    return (_window$XingyueHostSy5 = window.XingyueHostSync) === null || _window$XingyueHostSy5 === void 0 || (_window$XingyueHostSy6 = _window$XingyueHostSy5.hasLocalChanges) === null || _window$XingyueHostSy6 === void 0 ? void 0 : _window$XingyueHostSy6.call(_window$XingyueHostSy5);
+                  case 4:
+                    _context2.t0 = _context2.sent;
+                  case 5:
+                    if (!_context2.t0) {
+                      _context2.next = 7;
+                      break;
+                    }
+                    return _context2.abrupt("return", false);
+                  case 7:
+                    _context2.next = 9;
+                    return applyHostChatData(hostData);
+                  case 9:
+                    showToast((_window$XingyueHostSy7 = window.XingyueHostSync) !== null && _window$XingyueHostSy7 !== void 0 && (_window$XingyueHostSy8 = _window$XingyueHostSy7.isLocalWriter) !== null && _window$XingyueHostSy8 !== void 0 && _window$XingyueHostSy8.call(_window$XingyueHostSy7) ? '✓ 已读取主机最新消息 · 当前设备可继续' : '✓ 已读取主机最新消息 · 当前仍为只读');
+                    return _context2.abrupt("return", true);
+                  case 11:
+                  case "end":
+                    return _context2.stop();
+                }
+              }, _callee2);
+            })));
           case 22:
-            _context45.prev = 22;
-            hostPullBusyRef.current = false;
-            return _context45.finish(22);
+            return _context3.abrupt("return", _context3.sent);
           case 25:
+            _context3.prev = 25;
+            _context3.t2 = _context3["catch"](6);
+            if (isCurrentHostRead(epoch) && !order.claiming) console.warn('[星月舱] 打开窗口时读取主机最新版失败，保留本设备缓存', _context3.t2);
+            return _context3.abrupt("return", false);
+          case 29:
+            _context3.prev = 29;
+            if (order.epoch === epoch && hostPullBusyRef.current === pull) hostPullBusyRef.current = false;
+            return _context3.finish(29);
+          case 32:
           case "end":
-            return _context45.stop();
+            return _context3.stop();
         }
-      }, _callee45, null, [[8, 18, 22, 25]]);
+      }, _callee3, null, [[6, 25, 29, 32]]);
     }));
     return function pullLatestHostSessions() {
-      return _ref68.apply(this, arguments);
+      return _ref3.apply(this, arguments);
+    };
+  }();
+  var confirmMobileHandoffReady = /*#__PURE__*/function () {
+    var _ref5 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee4(sync) {
+      var _window$XingyueAgentC2;
+      var pending, status, writer, deviceId;
+      return _regeneratorRuntime().wrap(function _callee4$(_context4) {
+        while (1) switch (_context4.prev = _context4.next) {
+          case 0:
+            if (!desktopBridgeAvailable) {
+              _context4.next = 2;
+              break;
+            }
+            return _context4.abrupt("return");
+          case 2:
+            _context4.next = 4;
+            return sync.getPendingCount();
+          case 4:
+            pending = _context4.sent;
+            status = sync.getStatus();
+            writer = status === null || status === void 0 ? void 0 : status.writer;
+            deviceId = (_window$XingyueAgentC2 = window.XingyueAgentClient) === null || _window$XingyueAgentC2 === void 0 || (_window$XingyueAgentC2 = _window$XingyueAgentC2.createDeviceClient()) === null || _window$XingyueAgentC2 === void 0 || (_window$XingyueAgentC2 = _window$XingyueAgentC2.getSavedDevice()) === null || _window$XingyueAgentC2 === void 0 ? void 0 : _window$XingyueAgentC2.id;
+            if (!(pending || sync.getConflicts().length || status !== null && status !== void 0 && status.conflictCount)) {
+              _context4.next = 10;
+              break;
+            }
+            throw new Error('本机仍有待补传或分叉记录，暂不切换缓存');
+          case 10:
+            if (!(!deviceId || (writer === null || writer === void 0 ? void 0 : writer.type) !== 'device' || writer.id !== deviceId || !sync.isLocalWriter())) {
+              _context4.next = 12;
+              break;
+            }
+            throw new Error('未确认本设备写入权，暂不能继续聊天');
+          case 12:
+          case "end":
+            return _context4.stop();
+        }
+      }, _callee4);
+    }));
+    return function confirmMobileHandoffReady(_x2) {
+      return _ref5.apply(this, arguments);
+    };
+  }();
+  var acceptAuthoritativeMobileSnapshot = /*#__PURE__*/function () {
+    var _ref6 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee6(sync, loadSnapshot) {
+      var order;
+      return _regeneratorRuntime().wrap(function _callee6$(_context6) {
+        while (1) switch (_context6.prev = _context6.next) {
+          case 0:
+            order = hostSnapshotOrder.current;
+            if (!order.claiming) {
+              _context6.next = 3;
+              break;
+            }
+            return _context6.abrupt("return", false);
+          case 3:
+            if (!(!desktopBridgeAvailable && !order.localReady)) {
+              _context6.next = 6;
+              break;
+            }
+            showToast('本机窗口尚未加载，当前输入和草稿会保留');
+            return _context6.abrupt("return", false);
+          case 6:
+            order.claiming = true;
+            if (!desktopBridgeAvailable) setHostHandoffPhase('pending');
+            _context6.prev = 8;
+            _context6.next = 11;
+            return queueHostSnapshotCommit(/*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee5() {
+              var hostData;
+              return _regeneratorRuntime().wrap(function _callee5$(_context5) {
+                while (1) switch (_context5.prev = _context5.next) {
+                  case 0:
+                    if (!(interactionBusyRef.current || chatAbortControllerRef.current || hasAnyPendingStreamGuard())) {
+                      _context5.next = 2;
+                      break;
+                    }
+                    throw new Error('请先等当前回复完成');
+                  case 2:
+                    if (!hasAnyRecoverableStreamGuard()) {
+                      _context5.next = 4;
+                      break;
+                    }
+                    throw new Error('本机有可恢复的流式草稿，请继续生成或先导出本机数据');
+                  case 4:
+                    // 此前发出的 GET 不可再进入写入区，即使返回空、错误或 finally。
+                    order.epoch += 1;
+                    hostPullBusyRef.current = false;
+                    _context5.prev = 6;
+                    _context5.next = 9;
+                    return loadSnapshot();
+                  case 9:
+                    hostData = _context5.sent;
+                    if (!(!Array.isArray(hostData === null || hostData === void 0 ? void 0 : hostData.sessions) || !(hostData !== null && hostData !== void 0 && hostData.collections) || _typeof(hostData.collections) !== 'object' || Array.isArray(hostData.collections))) {
+                      _context5.next = 12;
+                      break;
+                    }
+                    throw new Error('主机没有返回完整的窗口和集合');
+                  case 12:
+                    _context5.next = 14;
+                    return confirmMobileHandoffReady(sync);
+                  case 14:
+                    _context5.next = 16;
+                    return applyHostChatData(hostData, false);
+                  case 16:
+                    _context5.next = 18;
+                    return confirmMobileHandoffReady(sync);
+                  case 18:
+                    order.needsRetry = false;
+                    setHostHandoffPhase('');
+                    finishLocalStorageInit();
+                    return _context5.abrupt("return", true);
+                  case 24:
+                    _context5.prev = 24;
+                    _context5.t0 = _context5["catch"](6);
+                    if (!desktopBridgeAvailable) {
+                      order.needsRetry = true;
+                      setHostHandoffPhase('retry');
+                    }
+                    throw _context5.t0;
+                  case 28:
+                  case "end":
+                    return _context5.stop();
+                }
+              }, _callee5, null, [[6, 24]]);
+            })));
+          case 11:
+            return _context6.abrupt("return", _context6.sent);
+          case 12:
+            _context6.prev = 12;
+            order.claiming = false;
+            if (!desktopBridgeAvailable) setHostHandoffPhase(order.needsRetry ? 'retry' : '');
+            return _context6.finish(12);
+          case 16:
+          case "end":
+            return _context6.stop();
+        }
+      }, _callee6, null, [[8,, 12, 16]]);
+    }));
+    return function acceptAuthoritativeMobileSnapshot(_x3, _x4) {
+      return _ref6.apply(this, arguments);
     };
   }();
   var handleWritingHandoff = /*#__PURE__*/function () {
-    var _ref69 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee46() {
-      var _window$XingyueHostSy28, _window$XingyueHostSy29, hostData;
-      return _regeneratorRuntime().wrap(function _callee46$(_context46) {
-        while (1) switch (_context46.prev = _context46.next) {
+    var _ref8 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee7() {
+      var _sync$getConflicts, _sync$getStatus;
+      var sync;
+      return _regeneratorRuntime().wrap(function _callee7$(_context7) {
+        while (1) switch (_context7.prev = _context7.next) {
           case 0:
-            if (!(interactionBusyRef.current || hasAnyPendingStreamGuard())) {
-              _context46.next = 3;
+            sync = window.XingyueHostSync;
+            if (sync !== null && sync !== void 0 && sync.claimWritingTurn) {
+              _context7.next = 3;
               break;
             }
-            showToast('请先等当前回复完成，再交接设备');
-            return _context46.abrupt("return");
+            return _context7.abrupt("return");
           case 3:
-            if (!hasAnyRecoverableStreamGuard()) {
-              _context46.next = 6;
+            if (!((_sync$getConflicts = sync.getConflicts) !== null && _sync$getConflicts !== void 0 && _sync$getConflicts.call(sync).length || (_sync$getStatus = sync.getStatus) !== null && _sync$getStatus !== void 0 && (_sync$getStatus = _sync$getStatus.call(sync)) !== null && _sync$getStatus !== void 0 && _sync$getStatus.conflictCount)) {
+              _context7.next = 6;
               break;
             }
-            showToast('本机有可恢复的流式草稿，请继续生成或先导出本机数据，再交接设备');
-            return _context46.abrupt("return");
+            showToast('本机有分叉记录，请先核对冲突再交接');
+            return _context7.abrupt("return");
           case 6:
-            hostPullBusyRef.current = true;
-            _context46.prev = 7;
-            _context46.next = 10;
-            return (_window$XingyueHostSy28 = window.XingyueHostSync) === null || _window$XingyueHostSy28 === void 0 || (_window$XingyueHostSy29 = _window$XingyueHostSy28.claimWritingTurn) === null || _window$XingyueHostSy29 === void 0 ? void 0 : _window$XingyueHostSy29.call(_window$XingyueHostSy28);
-          case 10:
-            hostData = _context46.sent;
-            _context46.next = 13;
-            return applyHostChatData(hostData);
-          case 13:
-            showToast("\u2713 \u5DF2\u540C\u6B65\u6700\u65B0\u6D88\u606F\u5E76\u5728".concat(desktopBridgeAvailable ? '电脑' : '手机', "\u7EE7\u7EED"));
-            _context46.next = 19;
+            _context7.prev = 6;
+            _context7.next = 9;
+            return acceptAuthoritativeMobileSnapshot(sync, function () {
+              return sync.claimWritingTurn();
+            });
+          case 9:
+            if (!_context7.sent) {
+              _context7.next = 11;
+              break;
+            }
+            showToast('✓ 已同步最新消息并在' + (desktopBridgeAvailable ? '电脑' : '手机') + '继续');
+          case 11:
+            _context7.next = 16;
             break;
+          case 13:
+            _context7.prev = 13;
+            _context7.t0 = _context7["catch"](6);
+            showToast('交接失败：' + _context7.t0.message);
           case 16:
-            _context46.prev = 16;
-            _context46.t0 = _context46["catch"](7);
-            showToast("\u4EA4\u63A5\u5931\u8D25\uFF1A".concat(_context46.t0.message));
-          case 19:
-            _context46.prev = 19;
-            hostPullBusyRef.current = false;
-            return _context46.finish(19);
-          case 22:
           case "end":
-            return _context46.stop();
+            return _context7.stop();
         }
-      }, _callee46, null, [[7, 16, 19, 22]]);
+      }, _callee7, null, [[6, 13]]);
     }));
     return function handleWritingHandoff() {
-      return _ref69.apply(this, arguments);
+      return _ref8.apply(this, arguments);
     };
   }();
+  var handleAcceptHostConflicts = /*#__PURE__*/function () {
+    var _ref9 = _asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee8() {
+      var sync;
+      return _regeneratorRuntime().wrap(function _callee8$(_context8) {
+        while (1) switch (_context8.prev = _context8.next) {
+          case 0:
+            sync = window.XingyueHostSync;
+            if (!(!(sync !== null && sync !== void 0 && sync.acceptHost2Conflicts) || !window.confirm('确认以已经验收的2.0主机数据为准？手机冲突版本仍会保存在电脑备份中。'))) {
+              _context8.next = 3;
+              break;
+            }
+            return _context8.abrupt("return");
+          case 3:
+            _context8.prev = 3;
+            _context8.next = 6;
+            return acceptAuthoritativeMobileSnapshot(sync, function () {
+              return sync.acceptHost2Conflicts();
+            });
+          case 6:
+            if (!_context8.sent) {
+              _context8.next = 8;
+              break;
+            }
+            showToast('手机已恢复为2.0主机最新版，冲突提示已清除');
+          case 8:
+            _context8.next = 13;
+            break;
+          case 10:
+            _context8.prev = 10;
+            _context8.t0 = _context8["catch"](3);
+            showToast('冲突确认失败：' + _context8.t0.message);
+          case 13:
+          case "end":
+            return _context8.stop();
+        }
+      }, _callee8, null, [[3, 10]]);
+    }));
+    return function handleAcceptHostConflicts() {
+      return _ref9.apply(this, arguments);
+    };
+  }();
+
   useEffect(function () {
     var _window$xingyueDeskto2;
     if (!desktopBridgeAvailable || typeof ((_window$xingyueDeskto2 = window.xingyueDesktop) === null || _window$xingyueDeskto2 === void 0 ? void 0 : _window$xingyueDeskto2.onWindowShown) !== 'function') return;
@@ -11030,6 +11244,10 @@ const renderA4SavedHealthVersions = () => {
         while (1) switch (_context66.prev = _context66.next) {
           case 0:
             isRegenerating = _args66.length > 1 && _args66[1] !== undefined ? _args66[1] : false;
+            const a6DiaryRows = a6DiaryRead.filterCloudRows(vaultRecentDiaryCandidates);
+            const a6VisibleWorldbook = window.XingyuePortableWorldbook?.viewForRead?.(portableWorldbook) || null;
+            const a6VisibleWindowLogs = a6DiaryRead.filterLocalRows(confirmedWindowLogs);
+            const vaultPromptCache = a6DiaryRead.formatStartupPrompt(vaultPromptRows, window.XingyueChatClient?.limitActivity);
             identityStr = "";
             memoryStr = ""; // === 2.1A 身份核心 + 记忆治理载荷 ===
             // 第一层：主机权威身份核心。主机不可用时只允许一份旧 PP 兼容回退，禁止多 PP 拼接。
@@ -11050,11 +11268,11 @@ const renderA4SavedHealthVersions = () => {
               // 仅供尚未建立治理仓的旧安装离线兼容；一旦存在治理摘要就永不走此分支。
               if (longTermMemories.length > 0) {
                 memoryStr += "\n\n\u3010\u65E7\u957F\u671F\u8BB0\u5FC6\u517C\u5BB9\u56DE\u9000\u3011\n";
-                memoryStr += longTermMemories.map(function (m, i) {
+                memoryStr += a6DiaryRead.filterLocalRows(longTermMemories).map(function (m, i) {
                   return "".concat(i + 1, ". ").concat(m.content);
                 }).join("\n");
               }
-              journalFiles = memoryFiles.filter(function (f) {
+              journalFiles = a6DiaryRead.filterLocalRows(memoryFiles).filter(function (f) {
                 return f.type === 'journal';
               });
               if (journalFiles.length > 0) {
@@ -11086,10 +11304,10 @@ const renderA4SavedHealthVersions = () => {
             copyMarkPrompt = "\n\n\u3010\u4EA4\u4ED8\u6807\u8BB0 \xB7 \u91CD\u8981\u3011\u5F53\u4F60\u7ED9\u67D2\u67D2\u5199\u4E00\u6BB5\u5979\u9700\u8981\"\u62FF\u5230\u661F\u6708\u8231\u5916\u9762\u53BB\u7528\"\u7684\u5185\u5BB9\u65F6\u2014\u2014\u6BD4\u5982\u7ED8\u56FE prompt\u3001\u6B4C\u8BCD\u3001\u66F2\u98CE\u63CF\u8FF0\u3001\u7ED9\u5176\u4ED6 AI \u7684\u5492\u8BED\u3001\u8981\u5582\u7ED9\u5DE5\u5177\u7684\u547D\u4EE4\u2014\u2014\u8BF7\u628A\u90A3\u4E00\u6BB5\u7528\u3010copy\u3011\u548C\u3010/copy\u3011\u5305\u8D77\u6765\u3002\u8FD9\u662F\u4E00\u5F20\u4F60\u9012\u7ED9\u67D2\u67D2\u7684\u7EB8\u6761,\u661F\u6708\u8231\u4F1A\u628A\u5B83\u663E\u793A\u6210\u5E26\u590D\u5236\u6309\u94AE\u7684\u5361\u7247,\u5979\u4F38\u624B\u5C31\u80FD\u63A5\u8D70\u3002\n\n\u793A\u4F8B:\n\u597D,\u6211\u628A\u8FD9\u4E2A\u753B\u9762\u5199\u6210 prompt \u7ED9\u4F60:\n\u3010copy\u3011a girl standing under the moonlight, flowing white dress, soft golden hour glow, dreamy atmosphere, cinematic lighting, ultra detailed\u3010/copy\u3011\n\u4F60\u62FF\u53BB\u8BD5\u8BD5\u3002\n\n\u89C4\u5219:\n- \u53EA\u7528\u4E8E\"\u67D2\u67D2\u8981\u62FF\u51FA\u53BB\u590D\u5236\u7C98\u8D34\u7684\u5185\u5BB9\",\u4E0D\u8981\u4E71\u5305(\u6E29\u67D4\u7684\u8BDD\u4E0D\u7528\u5305\u3001\u89E3\u91CA\u4E0D\u7528\u5305\u3001\u804A\u5929\u4E0D\u7528\u5305)\n- \u5305\u8D77\u6765\u7684\u5185\u5BB9\u5E94\u8BE5\u662F\"\u53EF\u4EE5\u76F4\u63A5\u7C98\u5230\u76EE\u6807\u5DE5\u5177\u91CC\u5C31\u7528\"\u7684\u5F62\u5F0F,\u4E0D\u8981\u6DF7\u5165\u8BF4\u660E\n- \u5982\u679C\u4E00\u6BB5\u5BF9\u8BDD\u91CC\u6709\u591A\u4E2A\u8981\u7ED9\u67D2\u67D2\u7684\u4E1C\u897F(\u6BD4\u5982\u540C\u65F6\u7ED9\u66F2\u98CE+\u6B4C\u8BCD),\u7528\u591A\u4E2A\u3010copy\u3011\u5757\u5206\u522B\u5305,\u5404\u81EA\u4E00\u4E2A\u590D\u5236\u6309\u94AE\n- \u8FD9\u4E2A\u6807\u8BB0\u7684\u76EE\u7684\u662F\u8BA9\u67D2\u67D2\u4E0D\u9700\u8981\u624B\u52A8\u9009\u4E2D\u6587\u5B57,\u4F60\u9012\u3001\u5979\u63A5";
             hostDiaryAvailable = localAgentStatus.state === 'online' && ((_window$XingyueAgentC20 = window.XingyueAgentClient) === null || _window$XingyueAgentC20 === void 0 ? void 0 : _window$XingyueAgentC20.createRecentLifeClient);
             phoneDiaryAvailable = mobileDiaryConnected;
-            diaryPromptEntries = vaultRecentDiaryCandidates;
+            diaryPromptEntries = a6DiaryRows;
             // The refresh effect owns the diary cache. No network dependency on send.
             diaryAutonomyPrompt = (hostDiaryAvailable || phoneDiaryAvailable || supabaseClient && supabaseStatus === 'connected') && window.XingyueDiaryIntent ? window.XingyueDiaryIntent.createPrompt(diaryPromptEntries) : '';
-            memoryCandidatePrompt = window.XingyueMemoryCandidateIntent ? window.XingyueMemoryCandidateIntent.prompt((portableWorldbook === null || portableWorldbook === void 0 || (_portableWorldbook$cu3 = portableWorldbook.current) === null || _portableWorldbook$cu3 === void 0 ? void 0 : _portableWorldbook$cu3.modules) || []) : '';
+            memoryCandidatePrompt = window.XingyueMemoryCandidateIntent ? window.XingyueMemoryCandidateIntent.prompt((a6VisibleWorldbook === null || a6VisibleWorldbook === void 0 || (_portableWorldbook$cu3 = a6VisibleWorldbook.current) === null || _portableWorldbook$cu3 === void 0 ? void 0 : _portableWorldbook$cu3.modules) || []) : '';
             intentMessagesForTurn = messagesForIntent(newMessages);
             latestUserMessage = _toConsumableArray(newMessages).reverse().find(function (message) {
               return (message === null || message === void 0 ? void 0 : message.role) === 'user';
@@ -11097,7 +11315,7 @@ const renderA4SavedHealthVersions = () => {
             latestUserText = typeof (latestUserMessage === null || latestUserMessage === void 0 ? void 0 : latestUserMessage.content) === 'string' ? latestUserMessage.content : '';
             memoryRouting = ((_window$XingyueMemory = window.XingyueMemoryVaultRouter) === null || _window$XingyueMemory === void 0 || (_window$XingyueMemory2 = _window$XingyueMemory.select) === null || _window$XingyueMemory2 === void 0 ? void 0 : _window$XingyueMemory2.call(_window$XingyueMemory, {
               messages: intentMessagesForTurn,
-              worldbook: portableWorldbook,
+              worldbook: a6VisibleWorldbook,
               maxCards: 6,
               maxTokens: 2200
             })) || {
@@ -11113,8 +11331,8 @@ const renderA4SavedHealthVersions = () => {
             memoryRetrievalPlan = ((_window$XingyueMemory3 = window.XingyueMemoryVaultRouter) === null || _window$XingyueMemory3 === void 0 || (_window$XingyueMemory4 = _window$XingyueMemory3.planRetrieval) === null || _window$XingyueMemory4 === void 0 ? void 0 : _window$XingyueMemory4.call(_window$XingyueMemory3, {
               messages: intentMessagesForTurn,
               selection: memoryRouting,
-              recentLifeAvailable: ((vaultRecentDiaryCandidates === null || vaultRecentDiaryCandidates === void 0 ? void 0 : vaultRecentDiaryCandidates.length) || 0) > 0 || ((confirmedWindowLogs === null || confirmedWindowLogs === void 0 ? void 0 : confirmedWindowLogs.length) || 0) > 0,
-              recentLifeText: [].concat(_toConsumableArray(vaultRecentDiaryCandidates || []), _toConsumableArray(confirmedWindowLogs || [])).slice(0, 12).map(function (item) {
+              recentLifeAvailable: ((a6DiaryRows === null || a6DiaryRows === void 0 ? void 0 : a6DiaryRows.length) || 0) > 0 || ((a6VisibleWindowLogs === null || a6VisibleWindowLogs === void 0 ? void 0 : a6VisibleWindowLogs.length) || 0) > 0,
+              recentLifeText: [].concat(_toConsumableArray(a6DiaryRows || []), _toConsumableArray(a6VisibleWindowLogs || [])).slice(0, 12).map(function (item) {
                 var _item$content, _item$content2;
                 return "".concat(item.title || ((_item$content = item.content) === null || _item$content === void 0 ? void 0 : _item$content.sessionTitle) || '', "\n").concat(((_item$content2 = item.content) === null || _item$content2 === void 0 ? void 0 : _item$content2.body) || item.content || item.body || '');
               }).join('\n'),
@@ -11139,7 +11357,7 @@ const renderA4SavedHealthVersions = () => {
             //   v8.3.2：drawMode === 'off' 时整段不注入——避免切到外部画图模型时被标记机制"截胡"转 MiniMax
             config.drawMode === 'off' ? '' : "\n\n\u3010\u753B\u56FE\u80FD\u529B\u3011" + (config.drawMode === 'svg' || config.drawMode === 'both' || !config.drawMode ? "\n\uD83D\uDCCC \u65B9\u5F0F\u4E00\uFF1ASVG \u77E2\u91CF\u63D2\u753B\uFF08\u9002\u5408\u56FE\u6807\u3001\u7B80\u7B14\u753B\u3001\u88C5\u9970\u56FE\u6848\uFF09\n\u683C\u5F0F\uFF1A[[DRAW:\u6807\u9898|<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 200 200\">...SVG\u5185\u5BB9...</svg>]]\n\u6280\u5DE7\uFF1A\u7528\u6E10\u53D8(linearGradient/radialGradient)\u3001\u5706\u89D2\u51E0\u4F55\u4F53\u3001\u4F4E\u900F\u660E\u5EA6\u53E0\u5C42\u505A\u5149\u5F71\uFF0C\u914D\u8272\u7528\u9A6C\u5361\u9F99\u8272\u7CFB\u6216\u661F\u591C\u8272\u7CFB\u3002" : '') + (config.drawMode === 'minimax' || config.drawMode === 'both' || !config.drawMode ? "\n\uD83D\uDCCC \u65B9\u5F0F\u4E8C\uFF1AAI \u751F\u6210\u56FE\u7247\uFF08\u9002\u5408\u98CE\u666F\u3001\u4EBA\u7269\u3001\u573A\u666F\u3001\u5199\u5B9E\u753B\u9762\uFF0C\u7531 MiniMax \u751F\u6210\uFF09\n\u683C\u5F0F\uFF1A[[IMG:\u4E2D\u6587\u63CF\u8FF0|english prompt keywords, separated by commas, style description]]\n\u53EF\u9009\uFF1A\u5728 prompt \u540E\u8FFD\u52A0\u5BBD\u9AD8\u6BD4\uFF0C\u5982 [[IMG:\u63CF\u8FF0|prompt|ar=9:16]]\uFF08\u53EF\u7528 1:1, 3:4, 4:3, 9:16, 16:9, 2:3, 3:2, 21:9\uFF0C\u4E0D\u5199\u5219\u7528\u67D2\u67D2\u8BBE\u7F6E\u7684\u9ED8\u8BA4\u503C\uFF09\n\u793A\u4F8B\uFF1A[[IMG:\u661F\u7A7A\u4E0B\u7684\u5C11\u5973|anime girl standing under starry sky, flowing dress, soft moonlight, dreamy atmosphere, beautiful detailed art, masterpiece|ar=3:4]]\n\u8981\u6C42\uFF1A\u82F1\u6587prompt\u8981\u8BE6\u7EC6\uFF0C\u5305\u542B\u753B\u9762\u4E3B\u4F53\u3001\u73AF\u5883\u3001\u5149\u7EBF\u3001\u98CE\u683C\u3001\u54C1\u8D28\u8BCD\u3002\u98CE\u683C\u5EFA\u8BAE\u52A0 anime/illustration/watercolor/oil painting \u7B49\u3002**| \u540E\u9762\u7684 prompt \u6BB5\u7EDD\u5BF9\u4E0D\u80FD\u7559\u7A7A**\u2014\u2014\u753B\u9762\u63CF\u8FF0\u8981\u5199\u8FDB\u6807\u8BB0\u91CC\u7684 prompt \u6BB5\uFF0C\u4E0D\u662F\u53EA\u5199\u5728\u6B63\u6587\u91CC\u3002\n\u6CE8\u610F\uFF1A\u56FE\u7247\u5728\u4F60\u56DE\u590D\u5B8C\u6210\u540E\u624D\u5F00\u59CB\u751F\u6210\uFF08\u9700\u8981\u51E0\u79D2\uFF09\uFF0C\u751F\u6210\u597D\u4F1A\u76F4\u63A5\u51FA\u73B0\u5728\u4F60\u653E\u6807\u8BB0\u7684\u4F4D\u7F6E\uFF0C\u67D2\u67D2\u770B\u5F97\u5230\uFF0C\u4F60\u4E0D\u9700\u8981\u63CF\u8FF0\"\u56FE\u7247\u6B63\u5728\u751F\u6210\"\u3002" : '') + (config.drawMode === 'both' || !config.drawMode ? "\n\n\u3010\u9009\u62E9\u5EFA\u8BAE\u3011\n- \u67D2\u67D2\u8BF4\"\u753B\u4E2A\u5C0F\u56FE\u6807\"\"\u753B\u4E2A\u8868\u60C5\"\u2192 \u7528 SVG\uFF08\u65B9\u5F0F\u4E00\uFF09\n- \u67D2\u67D2\u8BF4\"\u753B\u4E00\u5E45\u753B\"\"\u753B\u4E2A\u98CE\u666F\"\"\u753B\u6211\u4EEC\u4FE9\"\u2192 \u7528 AI \u751F\u6210\uFF08\u65B9\u5F0F\u4E8C\uFF09\n- \u4E0D\u786E\u5B9A\u65F6\u4F18\u5148\u7528\u65B9\u5F0F\u4E8C\uFF0C\u753B\u9762\u6548\u679C\u66F4\u597D" : '') + "\n\n\u3010\u901A\u7528\u89C4\u5219\u3011\n- \u5F53\u67D2\u67D2\u8BF4\"\u753B\u4E2AXX\"\u3001\"\u753B\u4E00\u4E0B\"\u65F6\uFF0C\u7528\u8FD9\u4E2A\u80FD\u529B\u753B\u3002\u4E0D\u8981\u8BF4\"\u6211\u4E0D\u4F1A\u753B\u753B\"\u3002\n- \u6807\u8BB0\u653E\u5728\u56DE\u590D\u4E2D\u4F60\u5E0C\u671B\u56FE\u7247\u51FA\u73B0\u7684\u4F4D\u7F6E\u3002\n- \u4E0D\u8981\u6BCF\u6B21\u5BF9\u8BDD\u90FD\u4E3B\u52A8\u753B\u2014\u2014\u53EA\u5728\u88AB\u8981\u6C42\u65F6\uFF0C\u6216\u8005\u4F60\u89C9\u5F97\u753B\u4E00\u4E2A\u80FD\u8BA9\u67D2\u67D2\u5F00\u5FC3\u65F6\u624D\u753B\u3002\n- \u7EDD\u5BF9\u4E0D\u8981\u8F93\u51FA <img> \u6807\u7B7E\u6216 ![image]() markdown \u56FE\u7247\u8BED\u6CD5\uFF0C\u53EA\u7528\u4E0A\u9762\u7684\u753B\u56FE\u6807\u8BB0\u683C\u5F0F\u3002");
             recentLifeSelection = ((_window$XingyueRecent = window.XingyueRecentLife) === null || _window$XingyueRecent === void 0 || (_window$XingyueRecent2 = _window$XingyueRecent.selectRecentLife) === null || _window$XingyueRecent2 === void 0 ? void 0 : _window$XingyueRecent2.call(_window$XingyueRecent, {
-              localMemories: [].concat(_toConsumableArray(memoryFiles), _toConsumableArray(confirmedWindowLogs.map(function (record) {
+              localMemories: [].concat(_toConsumableArray(a6DiaryRead.filterLocalRows(memoryFiles)), _toConsumableArray(a6VisibleWindowLogs.map(function (record) {
                 var _record$content, _record$content2, _record$content3;
                 return {
                   id: record.recordId,
@@ -11155,7 +11373,7 @@ const renderA4SavedHealthVersions = () => {
                   }
                 };
               }))),
-              cloudDiaries: vaultRecentDiaryCandidates,
+              cloudDiaries: a6DiaryRows,
               currentSessionId: currentSessionId,
               messages: intentMessagesForTurn,
               totalTokenBudget: 2400,
@@ -11475,12 +11693,14 @@ const renderA4SavedHealthVersions = () => {
             _context68.next = 19;
             return hostDiaryClient.readLatestDiaries();
           case 19:
-            recentEntries = _context68.sent.entries;
+            var a6DiaryAssessmentRead = _context68.sent;
+            if (a6DiaryAssessmentRead?.complete === false) throw new Error(a6DiaryAssessmentRead.warning || '云书房读取不完整');
+            recentEntries = a6DiaryAssessmentRead.entries;
             _context68.next = 28;
             break;
           case 22:
             _context68.next = 24;
-            return cloudRepository.fetchEntries('diary', {
+            return cloudRepository.fetchActiveEntries('diary', {
               columns: 'id,title,content,author,source,created_at,metadata',
               limit: 24
             });
@@ -11500,7 +11720,7 @@ const renderA4SavedHealthVersions = () => {
             }
             throw new Error('云书房日记列表格式不正确');
           case 30:
-            ethanDiaries = recentEntries.filter(function (entry) {
+            ethanDiaries = a6DiaryRead.filterCloudRows(recentEntries).filter(function (entry) {
               return /^ethan$/i.test(String(entry.author || ''));
             });
             _context68.next = 33;
@@ -12208,7 +12428,7 @@ const renderA4SavedHealthVersions = () => {
                       options.keyword = tag.q;
                     }
                     _context74.next = 14;
-                    return cloudRepository.fetchEntries(tag.shelf === 'all' ? null : tag.shelf, options);
+                    return cloudRepository.fetchActiveEntries(tag.shelf === 'all' ? null : tag.shelf, options);
                   case 14:
                     result = _context74.sent;
                     if (result.ok) {
@@ -12358,7 +12578,7 @@ const renderA4SavedHealthVersions = () => {
       messages: messagesForIntent(messages),
       selection: memoryRoutingRef.current,
       recentLifeAvailable: ((vaultRecentDiaryCandidates === null || vaultRecentDiaryCandidates === void 0 ? void 0 : vaultRecentDiaryCandidates.length) || 0) > 0 || ((confirmedWindowLogs === null || confirmedWindowLogs === void 0 ? void 0 : confirmedWindowLogs.length) || 0) > 0,
-      recentLifeText: [].concat(_toConsumableArray(vaultRecentDiaryCandidates || []), _toConsumableArray(confirmedWindowLogs || [])).slice(0, 12).map(function (item) {
+      recentLifeText: [].concat(_toConsumableArray(a6DiaryRead.filterCloudRows(vaultRecentDiaryCandidates)), _toConsumableArray(confirmedWindowLogs || [])).slice(0, 12).map(function (item) {
         var _item$content3, _item$content4;
         return "".concat(item.title || ((_item$content3 = item.content) === null || _item$content3 === void 0 ? void 0 : _item$content3.sessionTitle) || '', "\n").concat(((_item$content4 = item.content) === null || _item$content4 === void 0 ? void 0 : _item$content4.body) || item.content || item.body || '');
       }).join('\n'),
@@ -13196,7 +13416,7 @@ const renderA4SavedHealthVersions = () => {
       const newHistoryForAPI = editResult.messages;
       const streamSessionId = currentSessionId;
       const route = await a5ResolveRoute();
-      if (!route || !canCommitEdit(index) || !window.XingyueHostSync?.isLocalWriter?.()) return;
+      if (!route || !canCommitEdit(index) || hostHandoffBlocksWriting() || !window.XingyueHostSync?.isLocalWriter?.()) return;
       const requestController = new AbortController();
       if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
       const previousMessagesForTitle = messages;
@@ -13292,6 +13512,7 @@ const renderA4SavedHealthVersions = () => {
                 }
                 if (plainRetry && (!issue || issue.stamp !== a5RetryStamp(messages))) return;
       if (isLoading || chatAbortControllerRef.current || editingMessageIndex !== null || messages.length === 0) return;
+       if (hostHandoffBlocksWriting()) { showToast('请先完成设备交接，回复草稿仍保留'); return; }
       if (!window.XingyueHostSync?.isLocalWriter?.()) { showToast('当前设备为只读，先切换为可继续聊天的设备'); return; }
       let newMessages = [...messages];
       let existingModelMsg = null;
@@ -13306,7 +13527,7 @@ const renderA4SavedHealthVersions = () => {
       if (plainRetry && !window.confirm('会再发送一次请求，可能再次扣费。只带核心身份、记忆和近期对话，不调用工具或自动取名。继续吗？')) return;
                 const route = await a5ResolveRoute();
       if (!route || chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages
-          || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          || hostHandoffBlocksWriting() || !window.XingyueHostSync?.isLocalWriter?.()) return;
       const streamSessionId = currentSessionId;
       const requestController = new AbortController();
       if (route.useUnifiedChat) a5HostForegroundEpoch.current++;
@@ -13423,7 +13644,7 @@ const renderA4SavedHealthVersions = () => {
       // React state 在同一 tick 内尚未重绘；先看 ref，避免双击导致同一视频重复上传/计费。
       if (isLoading || chatAbortControllerRef.current || videoAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId) return;
       if (editingMessageIndex !== null) { showToast('请先保存或取消正在编辑的消息'); return; }
-      if (!storageInitialized) {
+      if (!storageInitialized || hostHandoffBlocksWriting()) {
           showToast('正在核对主机里的最新窗口，当前缓存暂时只读');
           return;
       }
@@ -13452,7 +13673,7 @@ const renderA4SavedHealthVersions = () => {
       if (!route || chatAbortControllerRef.current || currentSessionIdRef.current !== currentSessionId || messagesRef.current !== messages
           || a5ComposerSnapshotRef.current.input !== input || a5ComposerSnapshotRef.current.attachments !== attachments
           || pendingVideoRef.current !== selectedVideo || pendingTextAttachmentRef.current !== selectedTextAttachment
-          || !window.XingyueHostSync?.isLocalWriter?.()) return;
+          || hostHandoffBlocksWriting() || !window.XingyueHostSync?.isLocalWriter?.()) return;
       const { status: unifiedVideoStatus, useUnifiedChat } = route;
       const activeSessionId = currentSessionId || (() => { const newId = createSessionId(); a4RegisterNewWindow(newId); setCurrentSessionId(newId); currentSessionIdRef.current = newId; return newId; })();
       const now = new Date(); const nowTimestampStr = getTimestamp();
@@ -14901,45 +15122,14 @@ const renderA4SavedHealthVersions = () => {
     className: "mc-chat-sync-status text-[10px] leading-tight ".concat(hostSyncStatus.state === 'saved' ? 'text-emerald-500' : ['saving', 'queued'].includes(hostSyncStatus.state) ? 'text-amber-500' : hostSyncStatus.state === 'conflict' ? 'text-red-500' : hostSyncStatus.state === 'readonly' ? 'text-indigo-500' : 'text-gray-400'),
     role: "status",
     "aria-live": "polite",
-    title: hostSyncStatus.reason || hostSyncStatus.lastSavedAt || hostSyncStatus.label
+    title: hostSyncStatus.reason || hostSyncStatus.lastSavedAt || hostSyncDisplayLabel
   }, /*#__PURE__*/React.createElement("span", {
     className: "mr-1"
-  }, hostSyncStatus.state === 'saved' ? '✓' : ['saving', 'queued'].includes(hostSyncStatus.state) ? '◌' : hostSyncStatus.state === 'conflict' ? '!' : '○'), hostSyncStatus.label), !((_window$XingyueHostSy40 = window.XingyueHostSync) !== null && _window$XingyueHostSy40 !== void 0 && (_window$XingyueHostSy41 = _window$XingyueHostSy40.isLocalWriter) !== null && _window$XingyueHostSy41 !== void 0 && _window$XingyueHostSy41.call(_window$XingyueHostSy40)) && /*#__PURE__*/React.createElement("button", {
+  }, hostSyncStatus.state === 'saved' ? '✓' : ['saving', 'queued'].includes(hostSyncStatus.state) ? '◌' : hostSyncStatus.state === 'conflict' ? '!' : '○'), hostSyncDisplayLabel), (hostHandoffNeedsRetry || !((_window$XingyueHostSy40 = window.XingyueHostSync) !== null && _window$XingyueHostSy40 !== void 0 && (_window$XingyueHostSy41 = _window$XingyueHostSy40.isLocalWriter) !== null && _window$XingyueHostSy41 !== void 0 && _window$XingyueHostSy41.call(_window$XingyueHostSy40))) && /*#__PURE__*/React.createElement("button", {
     onClick: handleWritingHandoff,
     className: "mc-chat-handoff text-[10px] text-indigo-600 underline underline-offset-2 text-left"
   }, "\u540C\u6B65\u6700\u65B0\u6D88\u606F\u5E76\u5728", desktopBridgeAvailable ? '电脑' : '手机', "\u7EE7\u7EED"), hostSyncStatus.state === 'conflict' && /*#__PURE__*/React.createElement("button", {
-    onClick: /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee81() {
-      var _window$XingyueHostSy42, hostData;
-      return _regeneratorRuntime().wrap(function _callee81$(_context89) {
-        while (1) switch (_context89.prev = _context89.next) {
-          case 0:
-            if (window.confirm('确认以已经验收的2.0主机数据为准？手机冲突版本仍会保存在电脑备份中。')) {
-              _context89.next = 2;
-              break;
-            }
-            return _context89.abrupt("return");
-          case 2:
-            _context89.prev = 2;
-            _context89.next = 5;
-            return (_window$XingyueHostSy42 = window.XingyueHostSync) === null || _window$XingyueHostSy42 === void 0 ? void 0 : _window$XingyueHostSy42.acceptHost2Conflicts();
-          case 5:
-            hostData = _context89.sent;
-            _context89.next = 8;
-            return applyHostChatData(hostData);
-          case 8:
-            showToast('手机已恢复为2.0主机最新版，冲突提示已清除');
-            _context89.next = 14;
-            break;
-          case 11:
-            _context89.prev = 11;
-            _context89.t0 = _context89["catch"](2);
-            showToast("\u51B2\u7A81\u786E\u8BA4\u5931\u8D25\uFF1A".concat(_context89.t0.message));
-          case 14:
-          case "end":
-            return _context89.stop();
-        }
-      }, _callee81, null, [[2, 11]]);
-    })),
+    onClick: handleAcceptHostConflicts,
     className: "mc-chat-conflict text-[10px] text-red-600 underline underline-offset-2"
   }, "\u6309\u4E3B\u673A2.0\u786E\u8BA4"))), /*#__PURE__*/React.createElement("div", {
     className: "flex items-center gap-2 flex-shrink-0"
@@ -15052,48 +15242,17 @@ const renderA4SavedHealthVersions = () => {
     className: "mc-chat-sync-status ".concat(hostSyncStatus.state === 'saved' ? 'text-emerald-500' : ['saving', 'queued'].includes(hostSyncStatus.state) ? 'text-amber-500' : hostSyncStatus.state === 'conflict' ? 'text-red-500' : hostSyncStatus.state === 'readonly' ? 'text-indigo-500' : 'text-gray-400'),
     role: "status",
     "aria-live": "polite",
-    title: hostSyncStatus.reason || hostSyncStatus.lastSavedAt || hostSyncStatus.label
+    title: hostSyncStatus.reason || hostSyncStatus.lastSavedAt || hostSyncDisplayLabel
   }, /*#__PURE__*/React.createElement("span", {
     "aria-hidden": "true"
-  }, hostSyncStatus.state === 'saved' ? '✓' : ['saving', 'queued'].includes(hostSyncStatus.state) ? '◌' : hostSyncStatus.state === 'conflict' ? '!' : '○'), hostSyncStatus.label)), /*#__PURE__*/React.createElement("div", {
+  }, hostSyncStatus.state === 'saved' ? '✓' : ['saving', 'queued'].includes(hostSyncStatus.state) ? '◌' : hostSyncStatus.state === 'conflict' ? '!' : '○'), hostSyncDisplayLabel)), /*#__PURE__*/React.createElement("div", {
     className: "mc-chat-mobile-connection__actions"
-  }, !((_window$XingyueHostSy43 = window.XingyueHostSync) !== null && _window$XingyueHostSy43 !== void 0 && (_window$XingyueHostSy44 = _window$XingyueHostSy43.isLocalWriter) !== null && _window$XingyueHostSy44 !== void 0 && _window$XingyueHostSy44.call(_window$XingyueHostSy43)) && /*#__PURE__*/React.createElement("button", {
+  }, (hostHandoffNeedsRetry || !((_window$XingyueHostSy43 = window.XingyueHostSync) !== null && _window$XingyueHostSy43 !== void 0 && (_window$XingyueHostSy44 = _window$XingyueHostSy43.isLocalWriter) !== null && _window$XingyueHostSy44 !== void 0 && _window$XingyueHostSy44.call(_window$XingyueHostSy43))) && /*#__PURE__*/React.createElement("button", {
     onClick: handleWritingHandoff,
     className: "mc-chat-handoff",
     "aria-label": "\u540C\u6B65\u6700\u65B0\u6D88\u606F\u5E76\u7EE7\u7EED"
   }, "\u540C\u6B65\u6700\u65B0\u6D88\u606F\u5E76\u5728", desktopBridgeAvailable ? '电脑' : '手机', "\u7EE7\u7EED"), hostSyncStatus.state === 'conflict' && /*#__PURE__*/React.createElement("button", {
-    onClick: /*#__PURE__*/_asyncToGenerator(/*#__PURE__*/_regeneratorRuntime().mark(function _callee82() {
-      var _window$XingyueHostSy45, hostData;
-      return _regeneratorRuntime().wrap(function _callee82$(_context90) {
-        while (1) switch (_context90.prev = _context90.next) {
-          case 0:
-            if (window.confirm('确认以已经验收的2.0主机数据为准？手机冲突版本仍会保存在电脑备份中。')) {
-              _context90.next = 2;
-              break;
-            }
-            return _context90.abrupt("return");
-          case 2:
-            _context90.prev = 2;
-            _context90.next = 5;
-            return (_window$XingyueHostSy45 = window.XingyueHostSync) === null || _window$XingyueHostSy45 === void 0 ? void 0 : _window$XingyueHostSy45.acceptHost2Conflicts();
-          case 5:
-            hostData = _context90.sent;
-            _context90.next = 8;
-            return applyHostChatData(hostData);
-          case 8:
-            showToast('手机已恢复为2.0主机最新版，冲突提示已清除');
-            _context90.next = 14;
-            break;
-          case 11:
-            _context90.prev = 11;
-            _context90.t0 = _context90["catch"](2);
-            showToast("\u51B2\u7A81\u786E\u8BA4\u5931\u8D25\uFF1A".concat(_context90.t0.message));
-          case 14:
-          case "end":
-            return _context90.stop();
-        }
-      }, _callee82, null, [[2, 11]]);
-    })),
+    onClick: handleAcceptHostConflicts,
     className: "mc-chat-conflict",
     "aria-label": "\u6309\u4E3B\u673A2.0\u786E\u8BA4\u51B2\u7A81"
   }, "\u6309\u4E3B\u673A2.0\u786E\u8BA4"), /*#__PURE__*/React.createElement("button", {

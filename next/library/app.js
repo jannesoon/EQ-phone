@@ -1,5 +1,29 @@
-import { renderReadableContent } from './content-format.js?v=phone-r23';
-import { request as apiRequest } from './transport.js?v=phone-r23';
+import { renderReadableContent } from './content-format.js?v=phone-r24';
+import { apiUrl, readSession, request as apiRequest, requestJson } from './transport.js?v=phone-r24';
+// A fresh or legacy-cached book still renders if the optional module cannot
+// load. Only this panel is retried on page refresh; actions are never retried.
+let portableOwnerPanelModule = null;
+let portableOwnerPanelLoad = null;
+function ownerPanelUnavailable(panel) {
+  if (panel?.isConnected) panel.textContent = '电脑发布授权暂不可用。书房原有功能不受影响；可刷新后重试。';
+}
+function connectPortableOwnerPanel(panel) {
+  if (!panel?.isConnected) return;
+  const attach = implementation => {
+    if (!panel.isConnected) return;
+    if (!implementation) { ownerPanelUnavailable(panel); return; }
+    try { implementation.mountPortableHostOwnerPanel(panel, { apiUrl, requestJson, readSession }); }
+    catch (_) { ownerPanelUnavailable(panel); }
+  };
+  if (portableOwnerPanelModule) { attach(portableOwnerPanelModule); return; }
+  if (!portableOwnerPanelLoad) portableOwnerPanelLoad = import('./portable-host-panel.js?v=phone-r24').then(mod => {
+    if (!['mountPortableHostOwnerPanel','keepPortableHostOwnerPanel','disposePortableHostOwnerPanel']
+      .every(key => typeof mod[key] === 'function')) return null;
+    return (portableOwnerPanelModule = mod);
+  }).catch(() => null);
+  void portableOwnerPanelLoad.then(attach);
+}
+
 
 const $ = id => document.getElementById(id);
 const escapeHTML = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -623,9 +647,54 @@ function clearCloudRecords() {
   backupError = '';
   backupPollCount = 0;
 }
+// Read-side evidence only: send confirmed IDs to the same-origin chat app without
+// transferring any content or changing the book's mutating calls or permissions.
+const A6_BOOK_MARK_PREFIX = 'xingyue_cloud_memory_mark_v1:';
+let a6MarkSequence = 0;
+function captureBookReadMarks() {
+  const snapshot = new Map();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(A6_BOOK_MARK_PREFIX)) snapshot.set(key, localStorage.getItem(key));
+    }
+  } catch (_) {}
+  return snapshot;
+}
+function bookRowRemoved(row) {
+  const valid = value => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(?:[Tt ]|$)/.test(value.trim()) && Number.isFinite(Date.parse(value.trim())))
+    || (typeof value === 'number' && Number.isFinite(value) && value > 0);
+  const managed = row?.metadata?.yunshufang_web_v1;
+  if (managed && typeof managed === 'object' && Object.prototype.hasOwnProperty.call(managed, 'deletedAt')) return valid(managed.deletedAt);
+  if (managed && typeof managed === 'object' && Object.prototype.hasOwnProperty.call(managed, 'deleted_at')) return valid(managed.deleted_at);
+  return [row?.deletedAt, row?.deleted_at, row?.metadata?.deletedAt, row?.metadata?.deleted_at].some(valid);
+}
+function publishBookReadMarks(active, trashed, snapshot = null) {
+  const removed = new Set([...(trashed || []), ...(active || []).filter(bookRowRemoved)].map(record => String(record?.id ?? '').trim()).filter(Boolean));
+  try {
+    const apply = (id, state) => {
+      if (!id) return;
+      const key = A6_BOOK_MARK_PREFIX + encodeURIComponent(id);
+      const raw = localStorage.getItem(key);
+      if (snapshot && raw !== (snapshot.get(key) || null)) return;
+      let old;
+      try { old = JSON.parse(raw || 'null'); } catch (_) {}
+      if (old?.state === state || (!old && state === 'restored')) return;
+      const stamp = Date.now().toString(36) + '-book-' + (++a6MarkSequence).toString(36) + '-' + Math.random().toString(36).slice(2, 9);
+      localStorage.setItem(key, JSON.stringify({ state, stamp }));
+    };
+    for (const id of removed) apply(id, 'removed');
+    for (const row of active || []) {
+      const id = String(row?.id ?? '').trim();
+      if (id && !removed.has(id)) apply(id, 'restored');
+    }
+  } catch (_) { /* storage failures must not change library read/restore UI */ }
+}
+
 async function loadCloud({ open = false } = {}) {
   if (cloudStatus === 'loading') return;
   const generation = ++cloudRequestGeneration;
+  const memoryMarksAtStart = captureBookReadMarks();
   cloudAbortController?.abort();
   const controller = new AbortController();
   cloudAbortController = controller;
@@ -657,6 +726,7 @@ async function loadCloud({ open = false } = {}) {
     if (generation !== cloudRequestGeneration || controller.signal.aborted) return;
     cloudRecords = loaded.records;
     trashedRecords = loaded.trashedRecords;
+    publishBookReadMarks(Array.isArray(payload?.records) ? payload.records : cloudRecords, trashedRecords, memoryMarksAtStart);
     records = cloudRecords;
     currentMode = 'cloud';
     cloudLoadedAt = loaded.loadedAt;
@@ -838,6 +908,7 @@ function settingsMarkup() {
     const managed = cloudIsManaged();
      return `<section class="panel large-panel">${sectionHeading('settings','书房设置',managed?'真实云书房可管理浏览':'真实云书房只读浏览')}<div class="notice-box cloud-notice">${managed?'当前为真实云书房可管理模式。保存、编辑和回收站操作会直接写入云端，页面不会把真实草稿写入浏览器。':'当前为真实云书房只读模式。页面只保留本次读取的记录，不写入浏览器存储，也不会修改、删除、导出或收藏云端内容。'}</div>
      ${backupStatusMarkup()}
+    <section class="notice-box" id="portable-host-owner" aria-label="电脑发布授权"></section>
     <div class="settings-row"><div><h3>云端记录</h3><p>共 ${records.length} 条记录，回收站 ${trashedRecords.length} 条。${escapeHTML(loaded)}</p></div><button class="secondary-button" data-action="refresh-cloud" ${cloudStatus==='loading'?'disabled':''}>${icon('refresh')}${cloudStatus==='loading'?'正在刷新…':'刷新云端'}</button></div>
     ${cloudError?`<div class="cloud-error-box" role="alert">${escapeHTML(cloudError)}<button class="secondary-button" data-action="refresh-cloud">${icon('refresh')}重试</button></div>`:''}
     <div class="settings-row"><div><h3>回收站</h3><p>${managed?`${trashedRecords.length} 条记录暂时隐藏，可逐条恢复。`:'只读查看当前连接返回的回收站记录。'}</p></div><button class="secondary-button" data-view="trash">查看回收站</button></div>
@@ -911,12 +982,18 @@ function renderModeChrome() {
   renderCloudStatus();
 }
 function renderContent() {
+  const oldOwnerPanel = $('portable-host-owner');
+  const keepOwnerPanel = view==='settings' && modeIsCloud() && portableOwnerPanelModule?.keepPortableHostOwnerPanel(oldOwnerPanel)===true;
+  if (!keepOwnerPanel && oldOwnerPanel) portableOwnerPanelModule?.disposePortableHostOwnerPanel(oldOwnerPanel);
   const query = $('search').value.trim();
   if (view === 'prayer') {
     $('content-column').innerHTML = prayerMarkup();
     return;
   }
   $('content-column').innerHTML = view==='medical' ? (medicalRoomOpen ? medicalRoomMarkup() : `<section class="medical-entry" aria-labelledby="medical-entry-title"><button class="medical-back" data-view="home" aria-label="返回云书房">${icon('left')}<span>返回书房</span></button><div class="medical-entry-content"><div class="medical-entry-mark" aria-hidden="true"><svg viewBox="0 0 40 40"><path d="M15 5h10v10h10v10H25v10H15V25H5V15h10Z" fill="currentColor" stroke="none"/></svg></div><p class="eyebrow">PRIVATE HEALTH ARCHIVE</p><h2 id="medical-entry-title">辰医生的<br>病案室</h2><p class="medical-entry-subtitle">专属的健康档案，只为守护你</p><span class="medical-entry-rule"></span><p class="medical-entry-note">让健康更清晰，让生活更安心</p><div class="medical-entry-actions"><button class="medical-enter" data-action="medical-enter">进入病案室 ${icon('arrow')}</button><button class="medical-return" data-view="home">回到云书房</button></div><p class="medical-entry-demo">${modeIsCloud()?'与云书房共用当前登录 · 进入后按四个健康分区浏览':'前端演示 · 不载入真实健康资料'}</p></div></section>`) : view==='trash'&&!query&&!typeFilter&&!dateFilter ? trashMarkup() : view==='archive'&&!query&&!typeFilter&&!dateFilter ? archiveMarkup() : view==='settings' ? settingsMarkup() : view==='home'&&!query&&!typeFilter&&!dateFilter ? homeMarkup() : resultsMarkup();
+  const ownerPanel = $('portable-host-owner');
+  if (ownerPanel && keepOwnerPanel) ownerPanel.replaceWith(oldOwnerPanel);
+  else if (ownerPanel) connectPortableOwnerPanel(ownerPanel);
 }
 function renderFilters() {
   if (view === 'medical' && medicalRoomOpen) {
@@ -1104,6 +1181,7 @@ async function requestCloudWrite(path, { method = 'POST', body, timeoutMs = 1500
 function applyCloudRecord(record) {
   const normalized = normalizeCloudRecord(record, 0);
   const trashed = Boolean(normalized.deletedAt);
+  publishBookReadMarks(trashed ? [] : [{ ...record, id: normalized.id }], trashed ? [normalized] : []);
   cloudRecords = cloudRecords.filter(item => item.id !== normalized.id);
   trashedRecords = trashedRecords.filter(item => item.id !== normalized.id);
   if (trashed) trashedRecords.push(normalized); else cloudRecords.push(normalized);
@@ -1148,6 +1226,7 @@ async function performPurge(id) {
   try {
     const payload = await requestCloudWrite(`/api/entries/${encodeURIComponent(id)}/purge`, { timeoutMs: 120000, body: { expectedUpdatedAt: found.record.updatedAt || '', confirmationTitle: found.record.title, confirmationText, confirmed: true } });
     if (!payload?.ok || payload.id !== id || payload.purged !== true) throw new Error('清除结果未确认，请刷新核对。');
+    publishBookReadMarks([], [{ id }]);
     trashedRecords = trashedRecords.filter(record => record.id !== id);
     cloudRecords = cloudRecords.filter(record => record.id !== id);
     records = cloudRecords; cloudTotal = cloudRecords.length; cloudTrashTotal = trashedRecords.length;

@@ -61,6 +61,11 @@
             .replace(/[吗嘛呢吧呀啊？?，,。！!；;：:\[\]|]/g, ' ')
             .replace(/\s+/g, ' ').trim().slice(0, 120);
     };
+    const readableWorldbook = payload => {
+        const scope = typeof window !== 'undefined' ? window : globalThis;
+        const guard = scope.XingyuePortableWorldbook?.viewForRead;
+        return guard ? guard(payload) : payload;
+    };
     const findModule = (worldbook, title) => worldbook?.current?.modules?.find(module => text(module.title).includes(title));
     const chooseCards = (module, queryTerms, maxCards) => {
         const scored = (module?.cards || []).map((card, index) => {
@@ -76,6 +81,7 @@
     };
 
     const select = ({ messages = [], worldbook, maxCards = 6, maxTokens = 2200 } = {}) => {
+        worldbook = readableWorldbook(worldbook);
         const current = worldbook?.current;
         if (!current?.modules?.length) return { triggered: false, moduleKeys: [], moduleIds: [], cards: [], prompt: '', usedTokens: 0, needsDeepLookup: false, reason: 'memory-vault-unavailable' };
         const recent = messages.slice(-8);
@@ -111,6 +117,7 @@
     };
 
     const inspectDraft = ({ draft, selection, worldbook } = {}) => {
+        worldbook = readableWorldbook(worldbook);
         const source = text(draft);
         const loaded = new Set(selection?.moduleIds || []);
         const draftPatterns = {
@@ -124,6 +131,7 @@
     };
 
     const selectModulesById = ({ worldbook, moduleIds = [], maxCards = 5, maxTokens = 1800 } = {}) => {
+        worldbook = readableWorldbook(worldbook);
         const ids = new Set(moduleIds);
         const modules = (worldbook?.current?.modules || []).filter(module => ids.has(module.moduleId));
         const cards = [];

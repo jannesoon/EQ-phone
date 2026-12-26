@@ -170,13 +170,27 @@
                 const transport = await getTransport();
                 await readSessionOrThrow(transport);
                 const payload = await requestJson(transport, {
-                    method: 'GET',
+                    method: 'GET', cache: 'no-store',
                     headers: { 'X-Yunshufang-Read': '1' }
                 });
                 if (!payload || !Array.isArray(payload.entries)) {
                     throw invalidResponseError('云书房日记读取返回格式不正确');
                 }
-                return { entries: payload.entries };
+                // Preserve metadata and removal evidence from newer installations. The shared
+                // observation in the caller owns ordering, cache commits, and known tombstones.
+                const recentLife = global.XingyueRecentLife;
+                const removedIds = new Set(Array.isArray(payload.removedIds) ? payload.removedIds.map(value => String(value ?? '').trim()).filter(Boolean) : []);
+                const normal = row => row?.created_at || !row?.createdAt ? row : { ...row, created_at: row.createdAt };
+                for (const row of payload.entries) if (row?.id && recentLife?.isRemoved?.(row)) removedIds.add(String(row.id));
+                const entries = payload.entries.filter(row => row && !recentLife?.isRemoved?.(row) && !removedIds.has(String(row.id))).map(normal);
+                // This authenticated, no-cache GET is an active-only endpoint. Absence is not
+                // removal evidence. A positive row from a new observation can confirm a
+                // restoration even on installations that do not attach a wire protocol flag.
+                const verifiedManagedActiveRead = typeof recentLife?.isRemoved === 'function' && payload.complete !== false
+                    && payload.entries.every(row => row && typeof row.id === 'string' && row.id.trim()
+                        && !recentLife.isRemoved(row) && !removedIds.has(row.id.trim()));
+                return { entries, removedIds: [...removedIds], memoryReadVersion: payload.memoryReadVersion === 1 ? 1 : 0,
+                    verifiedManagedActiveRead, complete: payload.complete !== false, warning: payload.warning || '', fetchedAt: payload.fetchedAt || null };
             } catch (error) {
                 throw mapRequestError(error);
             }

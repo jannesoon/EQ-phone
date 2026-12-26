@@ -18,6 +18,18 @@
     let flushing = null;
     let syncSuspendedUntil = 0;
     let offlineContinuationActive = false;
+    // Network status is observational. A response started before a newer writer
+    // claim, or older than a status already accepted, cannot publish authority.
+    let writerFence = 0;
+    let writerTransitions = 0;
+    let requestedStatus = 0;
+    let appliedStatus = 0;
+    const withWriterTransition = mutate => async (...args) => {
+        writerFence += 1;
+        writerTransitions += 1;
+        try { return await mutate(...args); }
+        finally { writerTransitions -= 1; writerFence += 1; }
+    };
     const requestTimeoutMs = Math.max(1000, Number(global.__XINGYUE_SYNC_TIMEOUT_MS__) || 15000);
     const hasExplicitRequestTimeout = Number.isFinite(Number(global.__XINGYUE_SYNC_TIMEOUT_MS__)) && Number(global.__XINGYUE_SYNC_TIMEOUT_MS__) > 0;
     const MIN_UPLOAD_TIMEOUT_MS = 2 * 60 * 1000;
@@ -420,15 +432,26 @@
     };
 
     const refreshStatus = async () => {
+        const fence = writerFence;
+        const sequence = ++requestedStatus;
+        const current = () => !writerTransitions && fence === writerFence && sequence > appliedStatus;
+        if (!current()) return state;
         if (isLocalWriter()) await flushQueue();
+        if (!current()) return state;
         const pendingBeforeStatus = Number(await queue?.pendingCount() || 0);
+        if (!current()) return state;
         // 新启动时必须先核对主机写入者；否则一个带旧队列的独立 iPhone 容器会因
         // pendingCount > 0 永远跳过状态请求，既无法交接，也无法安全补传。
         if (pendingBeforeStatus > 0 && !['checking', 'unpaired'].includes(state.state)) return state;
         try {
             const response = await request('/api/sync/status');
-            if (response.status === 401 || response.status === 403) return publish({ state: 'unpaired', label: '主机数据：等待设备配对', reason: response.data?.error || '' });
+            if (!current()) return state;
+            if (response.status === 401 || response.status === 403) {
+                appliedStatus = sequence;
+                return publish({ state: 'unpaired', label: '主机数据：等待设备配对', reason: response.data?.error || '' });
+            }
             if (!response.ok || !response.data?.ok) throw new Error(response.data?.error || `HTTP ${response.status}`);
+            appliedStatus = sequence;
             const writer = response.data.sync?.writer || null;
             state = { ...state, writer };
             if (pendingBeforeStatus > 0 && isLocalWriter()) return flushQueue();
@@ -439,11 +462,13 @@
                 ? { state: 'saved', label: `主机已保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: response.data.sync.lastSavedAt, pendingCount: 0, conflictCount: 0, reason: '' }
                 : { state: 'idle', label: `等待保存 · ${localRole === 'desktop' ? '电脑' : '本入口'}可写`, writer, lastSavedAt: null, pendingCount: 0, conflictCount: 0, reason: '' });
         } catch (error) {
+            if (!current()) return state;
+            appliedStatus = sequence;
             return publish({ state: 'offline', label: '主机数据：等待主机恢复', reason: error?.message || '主机暂不可用' });
         }
     };
 
-    const acceptHost2Conflicts = async () => {
+    const acceptHost2Conflicts = withWriterTransition(async () => {
         const response = await request('/api/sync/conflicts/resolve', { resolution: 'host-2.0' });
         if (!response.ok || !response.data?.accepted) throw new Error(response.data?.error || '冲突确认失败');
         // “按主机确认”必须真的把主机快照带回本设备。只清冲突和改基线会让
@@ -464,7 +489,7 @@
         syncSuspendedUntil = 0;
         publish({ state: 'saved', label: '主机数据：已按2.0恢复到本设备', writer: restored.data.writer, pendingCount: 0, conflictCount: 0, lastSavedAt: data?.sync?.lastSavedAt || new Date().toISOString(), reason: '' });
         return data;
-    };
+    });
 
     const beginRestore = async (durationMs = 5000) => {
         syncSuspendedUntil = Date.now() + Math.max(1000, Number(durationMs || 5000));
@@ -487,7 +512,7 @@
         return publish({ state: 'saved', label: '主机数据：已恢复到本设备', pendingCount: 0, conflictCount: 0, lastSavedAt: new Date().toISOString(), reason: '' });
     };
 
-    const claimWritingTurn = async () => {
+    const claimWritingTurn = withWriterTransition(async () => {
         const pendingBeforeHandoff = Number(await queue?.pendingCount?.() || 0);
         if (!pendingBeforeHandoff) await beginRestore(15000);
         const response = await request('/api/sync/handoff', {});
@@ -517,7 +542,7 @@
         syncSuspendedUntil = 0;
         publish({ state: 'saved', label: `主机数据：交接完成 · 当前在${localRole === 'desktop' ? '电脑' : '手机'}继续`, writer: response.data.writer, pendingCount: 0, conflictCount: 0, lastSavedAt: data?.sync?.lastSavedAt || new Date().toISOString(), reason: '' });
         return finalData;
-    };
+    });
 
     const adoptHostBaseline = async data => {
         const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
