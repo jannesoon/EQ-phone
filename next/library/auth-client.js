@@ -1,5 +1,5 @@
 import './app.js';
-import { clearSession, isApiConfigured, readSession, requestJson } from './transport.js?v=phone-r25';
+import { clearSession, isApiConfigured, readSession, requestJson } from './transport.js?v=phone-r26';
 
 let locking = false;
 let checking = false;

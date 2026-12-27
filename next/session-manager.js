@@ -122,6 +122,166 @@
         });
     };
 
+    const stableValue = value => {
+      if(Array.isArray(value))return value.map(stableValue);
+      if(value && typeof value==='object')return Object.fromEntries(Object.keys(value).sort().map(key=>[key,stableValue(value[key])]));
+      return value;
+    };
+    const messageEquals=(a,b)=>JSON.stringify(stableValue(a))===JSON.stringify(stableValue(b));
+    const visibleText = value => typeof value === 'string' && value.length > 0 ? value : '';
+    const present = value => value !== undefined && value !== null;
+    const assistant = m => ['model', 'assistant'].includes(m?.role);
+    const integerTime = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
+    const sameOriginalTime = (a,b) => {
+      const x = integerTime(a?.timestampRaw), y = integerTime(b?.timestampRaw);
+      if (x !== null || y !== null) return x !== null && x === y;
+      const t = a?.timestamp;
+      return typeof t === 'string' && /^\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]/.test(t) && t === b?.timestamp;
+    };
+    const ordinaryUser = m => m?.role === 'user';
+    const sameReplyIdentity = (a,b) => (assistant(a) && assistant(b) || ordinaryUser(a) && ordinaryUser(b))
+      && a.role === b.role && typeof a.content === 'string' && a.content === b.content
+      && (present(a.id) === present(b.id)) && (!present(a.id) || String(a.id) === String(b.id))
+      && sameOriginalTime(a,b) && messageEquals(a.editedAt,b.editedAt) && messageEquals(a.resentAt,b.resentAt);
+    const variantFields = new Set(['content','reasoningContent','displayContent','timestamp','timestampRaw','modelName','editedAt','resentAt','versionLabel']);
+    const validVisibleVariant = v => v && typeof v === 'object' && !Array.isArray(v) && typeof v.content === 'string'
+      && Object.keys(v).every(k => variantFields.has(k) && (v[k] == null || typeof v[k] === 'string'
+        || typeof v[k] === 'number' && Number.isFinite(v[k])));
+    const selectedIndex = m => m.currentVariantIndex == null ? 0 : m.currentVariantIndex;
+    const validVisibleVariants = m => {
+      const rows = m.variants == null ? [] : m.variants;
+      const i = selectedIndex(m);
+      if (!Array.isArray(rows) || !Number.isInteger(i) || i < 0 || i >= Math.max(1,rows.length)) return null;
+      if (rows.length && (!rows.every(validVisibleVariant) || rows[i].content !== m.content)) return null;
+      if (rows.length && visibleText(m.reasoningContent) && visibleText(rows[i].reasoningContent)
+          && m.reasoningContent !== rows[i].reasoningContent) return null;
+      return rows;
+    };
+    const mergeMissingVisibleText = (a,b) => {
+      if ((present(a) && typeof a !== 'string') || (present(b) && typeof b !== 'string')) return { safe:false };
+      const left=visibleText(a),right=visibleText(b);
+      if (left && right && left !== right) return { safe:false };
+      return { safe:true, value:left || right || a, richer:!left && Boolean(right) };
+    };
+    const copyMissingVisible = (a,b) => {
+      const merged=mergeMissingVisibleText(a.reasoningContent,b.reasoningContent);
+      if(!merged.safe)return null;
+      const result={...a};
+      if(merged.richer)result.reasoningContent=merged.value;
+      return result;
+    };
+    // The old tail omitted these exact createUserMessage defaults. Keep the
+    // current host representation; explicit different display text, nonempty
+    // tool contexts, edits/variants and any other field remain evidence.
+    const canonicalUserDefaults = m => {
+      const rest={...m};
+      if(rest.sourceLayer==='user')delete rest.sourceLayer;
+      if(typeof rest.content==='string' && rest.displayContent===rest.content)delete rest.displayContent;
+      if(Array.isArray(rest.toolContexts)&&rest.toolContexts.length===0)delete rest.toolContexts;
+      // An empty local attachment list is the same as the sanitized old row.
+      // Never treat an actual attachment or a nonempty tool context as a default.
+      if(Array.isArray(rest.attachments)&&rest.attachments.length===0)delete rest.attachments;
+      return rest;
+    };
+    const compactReplyKeys = new Set(['role','content','id','timestamp','timestampRaw','modelName','editedAt','resentAt','currentVariantIndex','displayContent','reasoningContent','variants']);
+    const isCompactReply = m => assistant(m) && Object.keys(m).every(k=>m[k]===undefined||compactReplyKeys.has(k));
+    const hasToolField = (m,key) => m[key] !== undefined;
+    const toolKeys=['toolCalls','toolCallSummary'];
+    const noToolFields = m => toolKeys.every(k=>!hasToolField(m,k));
+    const hasProvenStoredTools = m => {
+      // Preserve only an already-persisted, display-side log. An explicit empty
+      // value, partial conflicting evidence, or arbitrary tool payload is not
+      // treated as a historical omission. No tool call is replayed by this proof.
+      const calls=m.toolCalls,summary=m.toolCallSummary;
+      return (calls===undefined || Array.isArray(calls)&&calls.length>0
+          && calls.every(x=>x&&typeof x==='object'&&!Array.isArray(x)&&typeof x.name==='string'&&x.name.trim()))
+        && (summary===undefined || typeof summary==='string'&&summary.trim())
+        && (calls!==undefined||summary!==undefined);
+    };
+    const matchingToolEvidence = (host,incoming) => {
+      if(toolKeys.every(k=>messageEquals(host[k],incoming[k])))return {};
+      // Both fields were absent from the exact old projection. Require the
+      // entire missing side to have that compact shape and the rich record to
+      // carry valid stored display logs. Never union independent/partial logs.
+      if(noToolFields(host)&&isCompactReply(host)&&hasProvenStoredTools(incoming))
+        return Object.fromEntries(toolKeys.filter(k=>hasToolField(incoming,k)).map(k=>[k,incoming[k]]));
+      if(noToolFields(incoming)&&isCompactReply(incoming)&&hasProvenStoredTools(host))return {};
+      return null;
+    };
+    const withoutVisible = m => {
+      const {reasoningContent,variants,currentVariantIndex,toolCalls,toolCallSummary,...rest}=m;
+      // Older tail code omitted displayContent when identical to content. This
+      // equivalence is narrowly defined, not an ignore-list for other metadata.
+      if(rest.displayContent===rest.content)delete rest.displayContent;
+      return rest;
+    };
+    const mergeVisibleReply = (host,incoming,{unique=true}={}) => {
+      if (messageEquals(host,incoming)) return host;
+      if (!unique || !sameReplyIdentity(host,incoming)) return null;
+      if (ordinaryUser(host)) return messageEquals(canonicalUserDefaults(host),canonicalUserDefaults(incoming)) ? host : null;
+      const tools=matchingToolEvidence(host,incoming);
+      if (!tools || !messageEquals(withoutVisible(host),withoutVisible(incoming))) return null;
+      const a=validVisibleVariants(host), b=validVisibleVariants(incoming);
+      if(!a || !b || selectedIndex(host)!==selectedIndex(incoming))return null;
+      const leftReason=mergeMissingVisibleText(host.reasoningContent,incoming.reasoningContent);
+      if(!leftReason.safe)return null;
+      const result=copyMissingVisible(host,incoming);
+      if (!result) return null;
+      Object.assign(result,tools);
+      if (a.length && b.length) {
+        if(a.length!==b.length)return null;
+        const variants=[];
+        for(let i=0;i<a.length;i++){
+          const {reasoningContent: ar,...av}=a[i],{reasoningContent: br,...bv}=b[i];
+          if(!messageEquals(av,bv))return null;
+          const v=copyMissingVisible(a[i],b[i]);if(!v)return null;variants.push(v);
+        }
+        result.variants=variants;
+      } else if(a.length!==b.length) {
+        const rich=a.length?a:b;
+        if(rich.length!==1 || selectedIndex(host)!==0)return null;
+        // The legacy short row can prove a singleton only if its selected version
+        // is the same body, identity/time/edits wherever the variant supplies them.
+        const v=rich[0],other=a.length?incoming:host;
+        for(const key of ['timestampRaw','timestamp','modelName','editedAt','resentAt','displayContent']){
+          if(present(v[key]) && present(other[key]) && !messageEquals(v[key],other[key]))return null;
+        }
+        // Do not infer a branch label or a nonzero selection from a short row;
+        // a singleton label is still preserved from the real rich record.
+        if(!a.length)result.variants=[{...v}];
+      }
+      const selected=result.variants?.[selectedIndex(host)];
+      if(selected){
+        const reasoning=mergeMissingVisibleText(result.reasoningContent,selected.reasoningContent);
+        if(!reasoning.safe)return null;
+        if(reasoning.richer)result.reasoningContent=reasoning.value;
+        const v=copyMissingVisible(selected,result);
+        if(!v)return null;
+        result.variants=result.variants.map((row,i)=>i===selectedIndex(host)?v:row);
+      }
+      if (!present(result.currentVariantIndex) && present(incoming.currentVariantIndex)) result.currentVariantIndex=incoming.currentVariantIndex;
+      return result;
+    };
+    const uniqueReplyAt = (rows,index) => {
+      const m=rows[index];
+      if(present(m?.id)) return rows.filter(row=>present(row?.id)&&String(row.id)===String(m.id)).length===1;
+      return rows.filter(row=>sameReplyIdentity(m,row)).length===1;
+    };
+
+    const sameLocalSyncRow = (hostRows,localRows,i) => {
+        const a=hostRows[i],b=localRows[i];
+        if(syncMessageKey(a)!==syncMessageKey(b))return false;
+        // Preserve existing local-image behavior by comparing the marker
+        // projection only. The local raw attachments stay local.
+        let local=b;
+        if(ordinaryUser(b)&&Array.isArray(b.attachments)&&b.attachments.some(item=>item?.dataUrl)
+            && String(a?.content||'').includes('【图片】')&&syncImageText(a)===syncImageText(b)){
+            local={...b,content:syncImageText(b)};
+            delete local.attachments;
+        }
+        return Boolean(mergeVisibleReply(a,local,{unique:uniqueReplyAt(hostRows,i)&&uniqueReplyAt(localRows,i)}));
+    };
+
     // 启动时不能只相信“队列为空”。如果手机本地内容比主机长，说明曾经有消息
     // 没有成功入队；此时必须保留手机内容并先补传，不能直接采用较旧主机基线。
     const compareSessionSequence = (hostSession, localSession) => {
@@ -130,11 +290,38 @@
         if (!hostSession) return localMessages.length ? 'local-only' : 'same';
         let common = 0;
         while (common < hostMessages.length && common < localMessages.length
-            && syncMessageKey(hostMessages[common]) === syncMessageKey(localMessages[common])) common += 1;
+            && sameLocalSyncRow(hostMessages,localMessages,common)) common += 1;
         if (common === hostMessages.length && common === localMessages.length) return 'same';
         if (common === hostMessages.length) return 'local-extension';
         if (common === localMessages.length) return 'host-extension';
         return 'diverged';
+    };
+
+    // A local cache is not disposable merely because its queue is empty.
+    // Keep all known real metadata forks; use the 10's strict compatible
+    // message relation for original times, visible reasoning, and tools.
+    const classifyLocalReadback = (host, local, baseRevision = null) => {
+        if (!local) return 'same';
+        if (!host) {
+            const title = String(local.title || '').trim();
+            return local.messages?.length || (title && title !== '新对话') ? 'local-only' : 'same';
+        }
+        const title = row => String(row?.title || '').trim();
+        const realTitle = row => title(row) && title(row) !== '新对话';
+        if (Boolean(host.archived) !== Boolean(local.archived)
+            || (realTitle(host) && realTitle(local) && title(host) !== title(local))) return 'diverged';
+        const created = row => {
+            if (row?.createdAt == null || row.createdAt === '') return null;
+            const value = Number.isFinite(Number(row.createdAt)) ? Number(row.createdAt) : Date.parse(row.createdAt);
+            return Number.isFinite(value) && value > 0 ? value : null;
+        };
+        const h = created(host), l = created(local);
+        if (h !== null && l !== null && h !== l) return 'diverged';
+        const relation = compareSessionSequence(host, local);
+        // A local shorter branch while the very same known host version is
+        // still current may be a local deletion, not a stale host prefix.
+        if (relation === 'host-extension' && baseRevision && baseRevision === host.hostRevision) return 'diverged';
+        return relation;
     };
 
     // 主机按用户选择只保存【图片】；同一设备重新读主机基线时，不能让占位
@@ -145,7 +332,14 @@
         const localById = new Map(localMessages.filter(message => message?.id).map(message => [String(message.id), message]));
         return {
             ...hostSession,
-            messages: (Array.isArray(hostSession?.messages) ? hostSession.messages : []).map((hostMessage, index) => {
+            messages: (Array.isArray(hostSession?.messages) ? hostSession.messages : []).map((originalHostMessage, index) => {
+                const positionalLocal=localMessages[index];
+                const filled=positionalLocal && mergeVisibleReply(originalHostMessage,positionalLocal,{
+                    unique:uniqueReplyAt(hostSession.messages,index)&&uniqueReplyAt(localMessages,index)
+                });
+                // Preserve only proven missing user-visible reply information;
+                // never replace an existing authoritative nonempty value.
+                const hostMessage=filled||originalHostMessage;
                 const localMessage = hostMessage?.id ? localById.get(String(hostMessage.id)) : localMessages[index];
                 if (!localMessage || String(hostMessage?.role) !== String(localMessage?.role)) return hostMessage;
                 if (hostMessage?.id && String(hostMessage.id) !== String(localMessage.id || '')) return hostMessage;
@@ -307,6 +501,7 @@
         summarizeSessionForArchive,
         stripHostSessionMetadata,
         compareSessionSequence,
+        classifyLocalReadback,
         preserveLocalImagesInHostSession,
         mergeAssistantTurnSegments,
         commitStreamedMessageVariant,
